@@ -17,9 +17,11 @@ use std::collections::BTreeMap;
 
 use gpui::{App, Context, Entity, Global};
 use openlogi_core::app::ForegroundApp;
+use openlogi_core::binding::{Action, Binding, ButtonId};
 use openlogi_core::config::Config;
 use openlogi_core::device::{DeviceInventory, StandaloneDevice};
 use openlogi_core::hid::{Dpi, SmartShiftStatus};
+use openlogi_core::macros::MacroDefinition;
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -207,6 +209,32 @@ impl AppState {
         } else {
             Err(self.config_issue().unwrap_or("Save failed").into())
         }
+    }
+    /// Save a validated global macro and bind it in the selected device's open
+    /// profile with one persistence/reload. A failed save restores both the
+    /// library and the binding projections.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid definition, no persistent device, or a
+    /// failed configuration save.
+    pub fn commit_macro_binding(
+        &mut self,
+        id: String,
+        definition: MacroDefinition,
+        button: ButtonId,
+    ) -> Result<StateEvents, String> {
+        definition.validate().map_err(|error| error.to_string())?;
+        let key = self.persistent_binding_key()?;
+        let app = self.editing_app().map(str::to_string);
+        self.config.edit(|config| {
+            let action = Action::RunMacro(id.clone());
+            config.macros.library.insert(id, definition);
+            match app {
+                Some(app) => config.set_per_app_binding(&key, &app, button, Some(action)),
+                None => config.set_binding(&key, button, Binding::Single(action)),
+            }
+        });
+        self.persist_binding_change("macro binding")
     }
     /// Delete a macro and its bindings while retaining all other configuration.
     pub(crate) fn delete_macro(&mut self, id: &str) -> Result<(), String> {

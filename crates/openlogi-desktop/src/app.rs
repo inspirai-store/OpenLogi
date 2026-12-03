@@ -5,7 +5,7 @@ use gpui::{
 };
 use gpui_base::Button as BaseButton;
 use gpui_component::{
-    Icon, IconName, TitleBar,
+    Icon, IconName, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     v_flex,
 };
@@ -248,6 +248,7 @@ impl AppView {
 
         let mouse_model = cx.new(|cx| MouseModelView::new(window, cx));
         let macro_panel = cx.new(|cx| crate::features::macros::MacroPanel::new(window, cx));
+        Self::guard_macro_close(&macro_panel, window, cx);
         let action_ring_panel = cx.new(ActionRingPanel::new);
         let keyboard_model = cx.new(FunctionRowView::new);
         let dpi_panel = cx.new(DpiPanel::new);
@@ -336,6 +337,29 @@ impl AppView {
         }
     }
 
+    fn guard_macro_close(
+        panel: &Entity<crate::features::macros::MacroPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closing_panel = panel.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(panel) = closing_panel.upgrade() else {
+                return true;
+            };
+            if window.has_active_dialog(cx) {
+                return false;
+            }
+            panel.update(cx, |panel, cx| {
+                if !panel.has_unsaved_draft() {
+                    return true;
+                }
+                panel.request_leave(window, cx, |window, _| window.remove_window());
+                false
+            })
+        });
+    }
+
     /// Keep the OS-appearance observer alive.
     pub fn set_appearance_obs(&mut self, sub: Subscription) {
         self.appearance_obs = Some(sub);
@@ -373,6 +397,17 @@ impl AppView {
         cx.notify();
     }
 
+    fn request_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == DetailTab::Macros {
+            let view = cx.entity();
+            self.macro_panel.update(cx, |panel, cx| {
+                panel.request_leave(window, cx, move |_, cx| view.update(cx, AppView::go_home));
+            });
+        } else {
+            self.go_home(cx);
+        }
+    }
+
     /// Attach the window-level back-navigation listeners to `root`: a mouse
     /// configurator should honor the hardware it configures. Two routes reach
     /// us — the native navigate button (its default binding never diverts, so
@@ -382,15 +417,15 @@ impl AppView {
     fn with_back_navigation(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         root.on_mouse_down(
             MouseButton::Navigate(NavigationDirection::Back),
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 if !matches!(this.route, Route::Home) {
-                    this.go_home(cx);
+                    this.request_home(window, cx);
                 }
             }),
         )
-        .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
+        .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
             if !matches!(this.route, Route::Home) {
-                this.go_home(cx);
+                this.request_home(window, cx);
             }
         }))
     }
@@ -523,7 +558,14 @@ impl AppView {
             .tab_group()
             .track_focus(&self.focus_handle)
             .key_context(APP_KEY_CONTEXT)
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if window.has_active_dialog(cx) { return; }
+                this.macro_panel.update(cx, |panel, cx| {
+                    if panel.has_unsaved_draft() {
+                        panel.request_leave(window, cx, |window, _| window.remove_window());
+                    } else { window.remove_window(); }
+                });
+            }))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             // Linux only: a client-side titlebar (window controls + drag region)

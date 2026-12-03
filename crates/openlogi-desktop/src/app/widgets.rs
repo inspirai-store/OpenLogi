@@ -27,7 +27,7 @@ pub(super) fn back_button(cx: &mut Context<AppView>) -> impl IntoElement {
         .small()
         .icon(IconName::ChevronLeft)
         .label(tr!("device.devices"))
-        .on_click(move |_, _, cx| view.update(cx, AppView::go_home))
+        .on_click(move |_, window, cx| view.update(cx, |view, cx| view.request_home(window, cx)))
 }
 
 /// Settings button in the Home header: opens the Settings window. The visible

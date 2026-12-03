@@ -160,6 +160,57 @@ impl AppState {
         &self.bindings.button_bindings
     }
 
+    /// The resolved action for `button` in the selected device's open profile,
+    /// including built-in defaults and bindings inherited from its global profile.
+    /// `Some(Action::None)` represents an explicitly unassigned action.
+    #[must_use]
+    pub fn current_button_action(&self, button: ButtonId) -> Option<&Action> {
+        self.button_bindings().get(&button)
+    }
+
+    /// The macro resolved for `button` in the selected device's open profile,
+    /// including a macro inherited from its global profile.
+    #[must_use]
+    pub fn macro_binding(&self, button: ButtonId) -> Option<&str> {
+        match self.current_button_action(button) {
+            Some(Action::RunMacro(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Unassign the button in the open profile with an explicit `Action::None`.
+    /// Per-app profiles suppress inherited global bindings. The macro definition
+    /// remains in the shared library; [`Self::clear_app_binding`] restores inheritance.
+    ///
+    /// # Errors
+    /// Returns an error when no persistent device is selected or saving fails.
+    pub fn unbind_macro(&mut self, button: ButtonId) -> Result<StateEvents, String> {
+        let key = self.persistent_binding_key()?;
+        let app = self.editing_app().map(str::to_string);
+        self.config.edit(|config| match app {
+            Some(app) => config.set_per_app_binding(&key, &app, button, Some(Action::None)),
+            None => config.set_binding(&key, button, Binding::Single(Action::None)),
+        });
+        self.persist_binding_change("macro unbinding")
+    }
+
+    /// Capture the persistent identity of the device whose bindings are open.
+    pub(super) fn persistent_binding_key(&self) -> Result<String, String> {
+        self.current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+            .map(str::to_string)
+            .ok_or_else(|| "No device with a persistent configuration key is selected".into())
+    }
+
+    /// Publish binding projections and events only after the config owner saves.
+    pub(super) fn persist_binding_change(&mut self, what: &str) -> Result<StateEvents, String> {
+        if !self.persist_and_reload(what) {
+            return Err(self.config_issue().unwrap_or("Save failed").into());
+        }
+        self.refresh_binding_projections();
+        Ok(self.for_current_device(StateEvent::BindingsChanged))
+    }
+
     /// Device-global gesture direction maps for the selected device.
     #[must_use]
     pub fn gesture_bindings(&self) -> &BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>> {
@@ -236,24 +287,23 @@ impl AppState {
 
     fn clear_app_bindings(&mut self, buttons: impl IntoIterator<Item = ButtonId>) -> StateEvents {
         let events = self.for_current_device(StateEvent::BindingsChanged);
-        let Some(key) = self
-            .current_record()
-            .and_then(DeviceRecord::persistent_config_key)
-            .map(str::to_string)
-        else {
-            return events;
-        };
+        self.try_clear_app_bindings(buttons).unwrap_or(events)
+    }
+
+    fn try_clear_app_bindings(
+        &mut self,
+        buttons: impl IntoIterator<Item = ButtonId>,
+    ) -> Result<StateEvents, String> {
+        let key = self.persistent_binding_key()?;
         let Some(app) = self.editing_app().map(str::to_string) else {
-            return events;
+            return Ok(self.for_current_device(StateEvent::BindingsChanged));
         };
         self.config.edit(|config| {
             for button in buttons {
                 config.set_per_app_binding(&key, &app, button, None);
             }
         });
-        self.refresh_binding_projections();
-        self.persist_and_reload("per-app binding");
-        events
+        self.persist_binding_change("per-app binding")
     }
 
     /// Restore live default inheritance without leaving the application's editor.
@@ -533,5 +583,529 @@ impl AppState {
         // The agent owns the gesture watcher; have it rebuild from config.
         self.persist_and_reload("gesture binding");
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use openlogi_core::config::ConfigFile;
+    use openlogi_core::device::{DeviceInventory, PairedDevice, ReceiverInfo};
+    use openlogi_core::macros::MacroDefinition;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::services::assets::AssetResolver;
+    use crate::services::ipc::Command;
+    use crate::state::tests::{KNOWN_MOUSE_KEY, state_with_a_known_mouse};
+    use crate::state::{ConfigPersistence, Sources};
+
+    type Commands = mpsc::UnboundedReceiver<Command>;
+
+    fn known_config() -> Config {
+        state_with_a_known_mouse().config.clone()
+    }
+
+    fn macro_state(config: Config, persistence: ConfigPersistence) -> (AppState, Commands) {
+        let disk = matches!(&persistence, ConfigPersistence::UserFile(_));
+        let resolver = AssetResolver::new();
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let state = AppState::new(Sources {
+            persistence,
+            ..Sources::in_memory(config, &resolver, commands)
+        });
+        if disk {
+            assert_one_reload(&mut receiver);
+        } else {
+            assert!(receiver.try_recv().is_err(), "unexpected IPC command");
+        }
+        (state, receiver)
+    }
+
+    fn disk_state(config: Config) -> (tempfile::TempDir, PathBuf, AppState, Commands) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(openlogi_core::paths::CONFIG_FILE);
+        let (_, mut file) = ConfigFile::load_from_path(&path).unwrap();
+        file.save(&config).unwrap();
+        let (state, receiver) = macro_state(config, ConfigPersistence::UserFile(file));
+        (dir, path, state, receiver)
+    }
+
+    fn assert_one_reload(receiver: &mut Commands) {
+        assert!(matches!(receiver.try_recv(), Ok(Command::ReloadConfig(_))));
+        assert!(
+            receiver.try_recv().is_err(),
+            "one binding transaction must send exactly one reload"
+        );
+    }
+
+    fn assert_bindings_changed(events: &StateEvents, key: &str) {
+        assert_eq!(*events, [StateEvent::BindingsChanged(DeviceKey::from(key))]);
+    }
+
+    #[test]
+    fn global_save_persists_library_and_binding_together_and_replaces_gestures() {
+        let mut config = known_config();
+        config.set_gesture_mode(KNOWN_MOUSE_KEY, ButtonId::Back, true);
+        config.set_binding(
+            KNOWN_MOUSE_KEY,
+            ButtonId::Forward,
+            Binding::Single(Action::Copy),
+        );
+        let (_dir, path, mut state, mut receiver) = disk_state(config);
+        assert!(state.gesture_bindings().contains_key(&ButtonId::Back));
+        let definition = MacroDefinition::example();
+
+        let events = state
+            .commit_macro_binding("new".into(), definition.clone(), ButtonId::Back)
+            .unwrap();
+
+        assert_bindings_changed(&events, KNOWN_MOUSE_KEY);
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("new"));
+        assert!(!state.gesture_bindings().contains_key(&ButtonId::Back));
+        let saved = Config::load_from_path(&path).unwrap();
+        assert_eq!(saved.macros.library["new"], definition);
+        assert_eq!(
+            saved.stored_bindings(KNOWN_MOUSE_KEY)[&ButtonId::Back],
+            Binding::Single(Action::RunMacro("new".into()))
+        );
+        assert_eq!(
+            saved.stored_bindings(KNOWN_MOUSE_KEY)[&ButtonId::Forward],
+            Binding::Single(Action::Copy)
+        );
+        assert_one_reload(&mut receiver);
+    }
+
+    #[test]
+    fn app_save_overwrites_definition_and_binding_only_in_selected_device_scope() {
+        const OTHER: &str = "unit:01020304";
+        let mut config = known_config();
+        let mut identity = config.device_identity(KNOWN_MOUSE_KEY).unwrap().clone();
+        identity.model_info.as_mut().unwrap().unit_id = [1, 2, 3, 4];
+        config.set_device_identity(OTHER, identity);
+        config.set_selected_device(Some(OTHER.into()));
+        config
+            .macros
+            .library
+            .insert("shared".into(), MacroDefinition::example());
+        config.set_binding(
+            KNOWN_MOUSE_KEY,
+            ButtonId::Back,
+            Binding::Single(Action::RunMacro("shared".into())),
+        );
+        config.set_binding(OTHER, ButtonId::Back, Binding::Single(Action::Copy));
+        config.set_per_app_binding(OTHER, "Editor", ButtonId::Back, Some(Action::Paste));
+        config.set_per_app_binding(OTHER, "Other app", ButtonId::Back, Some(Action::Undo));
+        let before = config.clone();
+        let (_dir, path, mut state, mut receiver) = disk_state(config);
+        assert_eq!(
+            state.current_record().unwrap().persistent_config_key(),
+            Some(OTHER)
+        );
+        let _ = state.set_editing_app(Some("Editor".into()));
+        let _ = state.set_editing_action_ring_app(Some("Other app".into()));
+        let mut definition = MacroDefinition::example();
+        definition.name = "Replacement".into();
+
+        let events = state
+            .commit_macro_binding("shared".into(), definition.clone(), ButtonId::Back)
+            .unwrap();
+
+        assert_bindings_changed(&events, OTHER);
+        assert_eq!(state.editing_app(), Some("Editor"));
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("shared"));
+        let saved = Config::load_from_path(&path).unwrap();
+        assert_eq!(saved.macros.library["shared"], definition);
+        assert_eq!(saved.macros.library.len(), 1);
+        assert_eq!(
+            saved.devices[KNOWN_MOUSE_KEY],
+            before.devices[KNOWN_MOUSE_KEY]
+        );
+        assert_eq!(saved.stored_bindings(OTHER), before.stored_bindings(OTHER));
+        assert_eq!(
+            saved.per_app_overrides(OTHER, "Editor").unwrap()[&ButtonId::Back],
+            Action::RunMacro("shared".into())
+        );
+        assert_eq!(
+            saved.per_app_overrides(OTHER, "Other app"),
+            before.per_app_overrides(OTHER, "Other app")
+        );
+        assert_one_reload(&mut receiver);
+    }
+
+    #[test]
+    fn live_device_binding_uses_persistent_identity_instead_of_transport_route() {
+        let mut state = state_with_a_known_mouse();
+        let route = state.current_record().unwrap().route_key.clone();
+        assert_ne!(route, KNOWN_MOUSE_KEY);
+        let _ = state.set_editing_app(Some("Editor".into()));
+
+        let events = state
+            .commit_macro_binding("new".into(), MacroDefinition::example(), ButtonId::Back)
+            .unwrap();
+
+        assert_bindings_changed(&events, KNOWN_MOUSE_KEY);
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("new"));
+        assert!(!state.config.devices.contains_key(&route));
+        assert_eq!(
+            state
+                .config
+                .per_app_overrides(KNOWN_MOUSE_KEY, "Editor")
+                .unwrap()[&ButtonId::Back],
+            Action::RunMacro("new".into())
+        );
+    }
+
+    #[test]
+    fn invalid_definition_does_not_change_library_binding_disk_or_reload() {
+        let config = known_config();
+        let (_dir, path, mut state, mut receiver) = disk_state(config);
+        let before = fs::read(&path).unwrap();
+        let bindings = state.button_bindings().clone();
+        let mut invalid = MacroDefinition::example();
+        invalid.name.clear();
+        let expected = invalid.validate().unwrap_err().to_string();
+
+        let error = state
+            .commit_macro_binding("new".into(), invalid, ButtonId::Back)
+            .unwrap_err();
+
+        assert_eq!(error, expected);
+        assert!(state.macro_config().library.is_empty());
+        assert_eq!(state.button_bindings(), &bindings);
+        assert_eq!(state.config_issue(), None);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(receiver.try_recv().is_err(), "unexpected IPC command");
+    }
+
+    #[test]
+    fn no_device_and_transient_device_reject_save_and_unbind_without_mutation() {
+        let record = state_with_a_known_mouse().current_record().unwrap().clone();
+        let mut model_info = record.model_info.unwrap();
+        model_info.unit_id = [0; 4];
+        let transient = DeviceInventory {
+            receiver: ReceiverInfo {
+                name: record.model_name,
+                vendor_id: 0x046d,
+                product_id: 0xb023,
+                unique_id: None,
+            },
+            paired: vec![PairedDevice {
+                slot: openlogi_core::hid::DIRECT_DEVICE_INDEX,
+                codename: record.codename,
+                wpid: None,
+                kind: record.kind,
+                online: true,
+                battery: None,
+                model_info: Some(model_info),
+                capabilities: record.capabilities,
+            }],
+        };
+        for inventories in [&[][..], std::slice::from_ref(&transient)] {
+            let resolver = AssetResolver::new();
+            let (commands, mut receiver) = mpsc::unbounded_channel();
+            let mut state = AppState::new(Sources {
+                inventories,
+                ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+            });
+            assert!(!state.current_device_is_persistent());
+            let bindings = state.button_bindings().clone();
+
+            let error = state
+                .commit_macro_binding("new".into(), MacroDefinition::example(), ButtonId::Back)
+                .unwrap_err();
+            assert_eq!(state.unbind_macro(ButtonId::Back).unwrap_err(), error);
+            assert!(state.macro_config().library.is_empty());
+            assert!(state.config.devices.is_empty());
+            assert_eq!(state.button_bindings(), &bindings);
+            assert!(receiver.try_recv().is_err(), "unexpected IPC command");
+        }
+    }
+
+    #[test]
+    fn locked_disk_save_rolls_back_new_and_overwritten_macros_and_all_projections() {
+        for app in [None, Some("Editor")] {
+            let mut config = known_config();
+            config
+                .macros
+                .library
+                .insert("old".into(), MacroDefinition::example());
+            config.set_gesture_mode(KNOWN_MOUSE_KEY, ButtonId::Back, true);
+            if let Some(app) = app {
+                config.set_per_app_binding(
+                    KNOWN_MOUSE_KEY,
+                    app,
+                    ButtonId::Back,
+                    Some(Action::RunMacro("old".into())),
+                );
+            }
+            let (_dir, path, mut state, mut receiver) = disk_state(config);
+            let _ = state.set_editing_app(app.map(str::to_string));
+            let before = fs::read(&path).unwrap();
+            let library = state.macro_config().library.clone();
+            let bindings = state.button_bindings().clone();
+            let gestures = state.gesture_bindings().clone();
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_added_extension("lock"))
+                .unwrap();
+            lock.try_lock().unwrap();
+
+            for id in ["new", "old"] {
+                let mut definition = MacroDefinition::example();
+                definition.name = "Replacement".into();
+                let error = state
+                    .commit_macro_binding(id.into(), definition, ButtonId::Back)
+                    .unwrap_err();
+
+                assert_eq!(state.config_issue(), Some(error.as_str()));
+                assert_eq!(state.macro_config().library, library);
+                assert_eq!(state.button_bindings(), &bindings);
+                assert_eq!(state.gesture_bindings(), &gestures);
+                assert_eq!(state.editing_app(), app);
+                assert_eq!(fs::read(&path).unwrap(), before);
+                assert!(receiver.try_recv().is_err(), "unexpected IPC command");
+            }
+        }
+    }
+
+    #[test]
+    fn disk_revision_conflict_preserves_external_changes_and_restores_local_state() {
+        let (_dir, path, mut state, mut receiver) = disk_state(known_config());
+        let bindings = state.button_bindings().clone();
+        let mut external = fs::read_to_string(&path).unwrap();
+        external.push_str("\n# External edit\n");
+        fs::write(&path, &external).unwrap();
+
+        let error = state
+            .commit_macro_binding("new".into(), MacroDefinition::example(), ButtonId::Back)
+            .unwrap_err();
+
+        assert!(error.contains("changed on disk"));
+        assert_eq!(state.config_issue(), Some(error.as_str()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        assert!(state.macro_config().library.is_empty());
+        assert_eq!(state.button_bindings(), &bindings);
+        assert!(receiver.try_recv().is_err(), "unexpected IPC command");
+    }
+
+    #[test]
+    fn app_unbind_disables_button_and_clear_override_separately_restores_inheritance() {
+        let mut config = known_config();
+        for id in ["global", "override"] {
+            config
+                .macros
+                .library
+                .insert(id.into(), MacroDefinition::example());
+        }
+        config.set_binding(
+            KNOWN_MOUSE_KEY,
+            ButtonId::Back,
+            Binding::Single(Action::RunMacro("global".into())),
+        );
+        config.set_per_app_binding(
+            KNOWN_MOUSE_KEY,
+            "Editor",
+            ButtonId::Back,
+            Some(Action::RunMacro("override".into())),
+        );
+        let (_dir, path, mut state, mut receiver) = disk_state(config);
+        let _ = state.set_editing_app(Some("Editor".into()));
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("override"));
+
+        assert_bindings_changed(
+            &state.unbind_macro(ButtonId::Back).unwrap(),
+            KNOWN_MOUSE_KEY,
+        );
+
+        assert_eq!(state.editing_app(), Some("Editor"));
+        assert_eq!(state.macro_binding(ButtonId::Back), None);
+        assert_eq!(
+            state.current_button_action(ButtonId::Back),
+            Some(&Action::None)
+        );
+        let saved = Config::load_from_path(&path).unwrap();
+        assert_eq!(
+            saved.per_app_overrides(KNOWN_MOUSE_KEY, "Editor").unwrap()[&ButtonId::Back],
+            Action::None
+        );
+        assert_eq!(
+            saved.stored_bindings(KNOWN_MOUSE_KEY)[&ButtonId::Back],
+            Binding::Single(Action::RunMacro("global".into()))
+        );
+        assert_eq!(saved.macros.library.len(), 2);
+        assert_one_reload(&mut receiver);
+
+        assert_bindings_changed(&state.clear_app_binding(ButtonId::Back), KNOWN_MOUSE_KEY);
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("global"));
+        let saved = Config::load_from_path(&path).unwrap();
+        assert!(saved.per_app_overrides(KNOWN_MOUSE_KEY, "Editor").is_none());
+        assert_eq!(saved.macros.library.len(), 2);
+        assert_one_reload(&mut receiver);
+        let _ = state.set_editing_app(None);
+
+        assert_bindings_changed(
+            &state.unbind_macro(ButtonId::Back).unwrap(),
+            KNOWN_MOUSE_KEY,
+        );
+
+        assert_eq!(state.macro_binding(ButtonId::Back), None);
+        assert_eq!(state.button_bindings()[&ButtonId::Back], Action::None);
+        let saved = Config::load_from_path(&path).unwrap();
+        assert_eq!(
+            saved.stored_bindings(KNOWN_MOUSE_KEY)[&ButtonId::Back],
+            Binding::Single(Action::None)
+        );
+        assert_eq!(saved.macros.library.len(), 2);
+        assert_one_reload(&mut receiver);
+    }
+
+    #[test]
+    fn app_unbind_suppresses_inherited_macro_without_changing_other_profiles() {
+        let mut config = known_config();
+        config
+            .macros
+            .library
+            .insert("global".into(), MacroDefinition::example());
+        config.set_binding(
+            KNOWN_MOUSE_KEY,
+            ButtonId::Back,
+            Binding::Single(Action::RunMacro("global".into())),
+        );
+        config.set_per_app_binding(
+            KNOWN_MOUSE_KEY,
+            "Other app",
+            ButtonId::Back,
+            Some(Action::Copy),
+        );
+        let (_dir, path, mut state, mut receiver) = disk_state(config);
+        let _ = state.set_editing_app(Some("Editor".into()));
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("global"));
+
+        assert_bindings_changed(
+            &state.unbind_macro(ButtonId::Back).unwrap(),
+            KNOWN_MOUSE_KEY,
+        );
+
+        assert_eq!(state.macro_binding(ButtonId::Back), None);
+        assert_eq!(
+            state.current_button_action(ButtonId::Back),
+            Some(&Action::None)
+        );
+        let saved = Config::load_from_path(&path).unwrap();
+        assert_eq!(
+            saved.per_app_overrides(KNOWN_MOUSE_KEY, "Editor").unwrap()[&ButtonId::Back],
+            Action::None
+        );
+        assert_eq!(
+            saved
+                .per_app_overrides(KNOWN_MOUSE_KEY, "Other app")
+                .unwrap()[&ButtonId::Back],
+            Action::Copy
+        );
+        assert_eq!(saved.macros.library.len(), 1);
+        assert_one_reload(&mut receiver);
+
+        let _ = state.set_editing_app(None);
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("global"));
+    }
+
+    #[test]
+    fn failed_unbind_reports_error_and_keeps_global_and_app_bindings() {
+        for app in [None, Some("Editor")] {
+            let mut config = known_config();
+            config
+                .macros
+                .library
+                .insert("old".into(), MacroDefinition::example());
+            config.set_binding(
+                KNOWN_MOUSE_KEY,
+                ButtonId::Back,
+                Binding::Single(Action::RunMacro("old".into())),
+            );
+            config.set_per_app_binding(
+                KNOWN_MOUSE_KEY,
+                "Editor",
+                ButtonId::Back,
+                Some(Action::RunMacro("old".into())),
+            );
+            let (_dir, path, mut state, mut receiver) = disk_state(config);
+            let _ = state.set_editing_app(app.map(str::to_string));
+            let before = fs::read(&path).unwrap();
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_added_extension("lock"))
+                .unwrap();
+            lock.try_lock().unwrap();
+
+            let error = state.unbind_macro(ButtonId::Back).unwrap_err();
+
+            assert_eq!(state.config_issue(), Some(error.as_str()));
+            assert_eq!(state.macro_binding(ButtonId::Back), Some("old"));
+            assert_eq!(state.editing_app(), app);
+            assert_eq!(state.macro_config().library.len(), 1);
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(receiver.try_recv().is_err(), "unexpected IPC command");
+        }
+    }
+
+    #[test]
+    fn read_only_config_rejects_atomic_save_and_unbind_without_losing_existing_macro() {
+        let mut config = known_config();
+        config
+            .macros
+            .library
+            .insert("old".into(), MacroDefinition::example());
+        config.set_binding(
+            KNOWN_MOUSE_KEY,
+            ButtonId::Back,
+            Binding::Single(Action::RunMacro("old".into())),
+        );
+        let library = config.macros.library.clone();
+        let (mut state, mut receiver) =
+            macro_state(config, ConfigPersistence::ReadOnly("load failure".into()));
+
+        assert_eq!(
+            state
+                .commit_macro_binding("new".into(), MacroDefinition::example(), ButtonId::Back)
+                .unwrap_err(),
+            "load failure"
+        );
+        assert_eq!(
+            state.unbind_macro(ButtonId::Back).unwrap_err(),
+            "load failure"
+        );
+        assert_eq!(state.macro_config().library, library);
+        assert_eq!(state.macro_binding(ButtonId::Back), Some("old"));
+        assert_eq!(state.config_issue(), Some("load failure"));
+        assert!(receiver.try_recv().is_err(), "failed saves must not reload");
+    }
+
+    #[test]
+    fn resolved_action_distinguishes_default_forward_macro_and_unassigned() {
+        let mut state = state_with_a_known_mouse();
+        assert_eq!(
+            state.current_button_action(ButtonId::Forward),
+            Some(&Action::MouseForward)
+        );
+        assert_eq!(state.macro_binding(ButtonId::Forward), None);
+
+        let _ = state.commit_binding(ButtonId::Forward, Action::None);
+        assert_eq!(
+            state.current_button_action(ButtonId::Forward),
+            Some(&Action::None)
+        );
+        let _ = state
+            .commit_macro_binding("new".into(), MacroDefinition::example(), ButtonId::Forward)
+            .unwrap();
+        assert_eq!(
+            state.current_button_action(ButtonId::Forward),
+            Some(&Action::RunMacro("new".into()))
+        );
+        assert_eq!(state.macro_binding(ButtonId::Forward), Some("new"));
     }
 }

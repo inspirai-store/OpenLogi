@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(macros)* add a three-pane editor with compact action rows, contextual properties, undo/redo, draft testing and a separate G604 setup guide.
+
+### Fixed
+
+- *(macros)* keep runtime controls clear of the inspector drawer in narrow windows.
+- *(windows)* exclude the installed desktop's mouse controls from macro recordings.
+
 ## [0.8.11] - 2026-10-02
 
 ### Added

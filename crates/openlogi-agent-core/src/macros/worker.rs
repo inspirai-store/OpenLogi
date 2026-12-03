@@ -139,10 +139,12 @@ impl Worker {
                     event,
                     MacroEvent::Down(openlogi_core::macros::MacroInput::Key { .. })
                         | MacroEvent::Up(openlogi_core::macros::MacroInput::Key { .. })
-                ) && self
-                    .foreground
-                    .as_ref()
-                    .is_some_and(|app| app.ends_with("openlogi-desktop.exe"));
+                ) && self.foreground.as_ref().is_some_and(|app| {
+                    app.rsplit(['\\', '/']).next().is_some_and(|basename| {
+                        basename.eq_ignore_ascii_case("openlogi-desktop.exe")
+                            || basename.eq_ignore_ascii_case("OpenLogi.exe")
+                    })
+                });
                 if !own_mouse_control && handle.recording.load(Ordering::Acquire) {
                     if self.recorder.events.len() + self.recorder.held.len() + 3 < 100_000 {
                         self.recorder.push(event, at);
@@ -271,7 +273,75 @@ mod tests {
     use super::*;
     use openlogi_core::binding::{Binding, ButtonId};
     use openlogi_core::device_order::{DeviceIdentity, DeviceStableId};
+    use openlogi_core::macros::MacroInput;
     use std::sync::Arc;
+
+    #[test]
+    fn recording_filters_desktop_mouse_events_and_preserves_keyboard_input() {
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let handle = MacroHandle {
+            tx,
+            status: Arc::default(),
+            emergency: Arc::new(std::sync::RwLock::new(
+                openlogi_core::macros::MacroConfig::default().emergency_stop,
+            )),
+            recording: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            reserved: Arc::default(),
+            device: Arc::default(),
+            cancel_epoch: Arc::default(),
+        };
+        let key = MacroInput::Key {
+            scan_code: 0x1e,
+            extended: false,
+        };
+        let events = [
+            MacroEvent::Down(MacroInput::Left),
+            MacroEvent::Up(MacroInput::Left),
+            MacroEvent::Wheel { x: 120, y: -120 },
+            MacroEvent::Down(key),
+            MacroEvent::Up(key),
+        ];
+        let at = Instant::now();
+        for (foreground, desktop) in [
+            (Some(r"C:\dev\target\debug\openlogi-desktop.exe"), true),
+            (Some(r"C:\Program Files\OpenLogi\OpenLogi.exe"), true),
+            (Some(r"C:\dev\target\debug\OPENLOGI-DESKTOP.EXE"), true),
+            (Some(r"C:\Program Files\OpenLogi\openlogi.exe"), true),
+            (Some(r"C:\Program Files\OpenLogi\OPENLOGI.EXE"), true),
+            (Some("openlogi-desktop.exe"), true),
+            (Some("OpenLogi.exe"), true),
+            (Some("C:/Program Files/OpenLogi/OpenLogi.exe"), true),
+            (Some(r"C:\other\editor.exe"), false),
+            (Some(r"C:\other\other-openlogi.exe"), false),
+            (Some(r"C:\other\other-openlogi-desktop.exe"), false),
+            (Some(r"C:\OpenLogi.exe\editor.exe"), false),
+            (None, false),
+        ] {
+            let mut worker = Worker {
+                foreground: foreground.map(str::to_owned),
+                ..Worker::default()
+            };
+            for event in &events {
+                assert!(worker.command(
+                    Envelope {
+                        epoch: 0,
+                        window: None,
+                        command: Command::Physical(event.clone(), at),
+                    },
+                    0,
+                    &handle,
+                ));
+            }
+            let recorded: Vec<_> = worker
+                .recorder
+                .finish()
+                .into_iter()
+                .filter(|event| !matches!(event, MacroEvent::Delay(_)))
+                .collect();
+            let expected = if desktop { &events[3..] } else { &events[..] };
+            assert_eq!(recorded, expected, "foreground: {foreground:?}");
+        }
+    }
 
     #[test]
     fn bluetooth_trigger_resolves_saved_unit_bindings_and_application_override() {

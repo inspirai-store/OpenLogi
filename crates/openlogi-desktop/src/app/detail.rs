@@ -241,7 +241,19 @@ fn detail_navigation(
                         .flex_none(),
                 )
                 .child(tab.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.active_tab == DetailTab::Macros && tab != DetailTab::Macros {
+                        let view = cx.entity();
+                        this.macro_panel.update(cx, |panel, cx| {
+                            panel.request_leave(window, cx, move |_, cx| {
+                                view.update(cx, |view, cx| {
+                                    view.active_tab = tab;
+                                    cx.notify();
+                                });
+                            });
+                        });
+                        return;
+                    }
                     this.active_tab = tab;
                     this.macro_panel.update(cx, |panel, cx| {
                         panel.set_visible(tab == DetailTab::Macros, cx);
