@@ -6,16 +6,17 @@
 //! beside this file: gesture mode in [`gestures`](super::gestures),
 //! per-application profiles in [`per_app`](super::per_app).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CameraControls, Config, DeviceIdentity, LightSettings, Lighting, ScrollResolution, SmartShift,
-    ThumbwheelSensitivity,
+    CameraControls, CameraStreamMode, Config, DeviceIdentity, DisableKey, LightSettings, Lighting,
+    MomentumScrolling, OnboardMemory, ScrollResolution, SmartShift, ThumbwheelSensitivity,
 };
 use crate::binding::{
-    ActionRingConfig, ActionRingIcon, ActionRingSlot, Binding, ButtonId, RingAction,
+    Action, ActionRingConfig, ActionRingIcon, ActionRingSize, ActionRingSlot, Binding, ButtonId,
+    GamingLayout, KeypadPage, RingAction, default_binding_on,
 };
-use crate::hid::Dpi;
+use crate::hid::{Dpi, PointerSpeed, ReportRate};
 
 impl Config {
     /// The bindings stored for `device_key` as they were committed, or an
@@ -68,6 +69,15 @@ impl Config {
             .or_default()
             .action_ring
             .haptics = enabled;
+    }
+
+    /// Set how large `device_key`'s Actions Ring is drawn.
+    pub fn set_action_ring_size(&mut self, device_key: &str, size: ActionRingSize) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .action_ring
+            .size = size;
     }
 
     /// Replace or clear one slot in the default Actions Ring layout.
@@ -248,6 +258,23 @@ impl Config {
             .camera_profile = name;
     }
 
+    /// The frame size and rate saved for `device_key`'s live preview, or
+    /// `None` when the user never picked one.
+    #[must_use]
+    pub fn camera_stream_mode(&self, device_key: &str) -> Option<CameraStreamMode> {
+        self.devices
+            .get(device_key)
+            .and_then(|d| d.camera_stream_mode)
+    }
+
+    /// Record the frame size and rate `device_key`'s live preview opens at.
+    pub fn set_camera_stream_mode(&mut self, device_key: &str, mode: CameraStreamMode) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .camera_stream_mode = Some(mode);
+    }
+
     /// The standalone-light config for `device_key`, or `None` if unset.
     #[must_use]
     pub fn light(&self, device_key: &str) -> Option<LightSettings> {
@@ -274,6 +301,30 @@ impl Config {
         self.devices.entry(device_key.to_string()).or_default().dpi = Some(dpi);
     }
 
+    /// Known keys managed for `device_key`, or `None` when OpenLogi should not
+    /// change the keyboard's current `DisableKeys` state.
+    #[must_use]
+    pub fn disabled_keys(&self, device_key: &str) -> Option<&BTreeSet<DisableKey>> {
+        self.devices
+            .get(device_key)
+            .and_then(|device| device.disabled_keys.as_ref())
+    }
+
+    /// Persist the complete desired known-key set for `device_key`.
+    pub fn set_disabled_keys(&mut self, device_key: &str, disabled_keys: BTreeSet<DisableKey>) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .disabled_keys = Some(disabled_keys);
+    }
+
+    /// Return `device_key` to unmanaged Disable Keys state.
+    pub fn clear_disabled_keys(&mut self, device_key: &str) {
+        if let Some(device) = self.devices.get_mut(device_key) {
+            device.disabled_keys = None;
+        }
+    }
+
     /// The SmartShift wheel config for `device_key`, or `None` if never set.
     #[must_use]
     pub fn smartshift(&self, device_key: &str) -> Option<SmartShift> {
@@ -294,6 +345,158 @@ impl Config {
             .entry(device_key.to_string())
             .or_default()
             .fn_lock = Some(fn_lock);
+    }
+
+    /// Whether the agent keeps `device_key`'s key layout on the host OS. On
+    /// unless the user turned it off, as in Logi Options+.
+    #[must_use]
+    pub fn keep_os_layout(&self, device_key: &str) -> bool {
+        self.devices
+            .get(device_key)
+            .and_then(|d| d.keep_os_layout)
+            .unwrap_or(true)
+    }
+    /// Record whether the agent keeps `device_key`'s key layout on the host
+    /// OS.
+    pub fn set_keep_os_layout(&mut self, device_key: &str, keep: bool) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .keep_os_layout = Some(keep);
+    }
+
+    /// The stored onboard memory of `device_key`.
+    #[must_use]
+    pub fn onboard_memory(&self, device_key: &str) -> Option<OnboardMemory> {
+        self.devices.get(device_key).and_then(|d| d.onboard_memory)
+    }
+
+    /// Store the onboard memory of `device_key`.
+    pub fn set_onboard_memory(&mut self, device_key: &str, memory: Option<OnboardMemory>) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .onboard_memory = memory;
+    }
+
+    /// The persisted report rate for `device_key`, or `None` when the user
+    /// never chose one (the device keeps its own rate).
+    #[must_use]
+    pub fn report_rate(&self, device_key: &str) -> Option<ReportRate> {
+        self.devices.get(device_key).and_then(|d| d.report_rate)
+    }
+    /// Record the report rate for `device_key`; the agent re-applies it when
+    /// the device reconnects on a connection that lists it.
+    pub fn set_report_rate(&mut self, device_key: &str, rate: ReportRate) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .report_rate = Some(rate);
+    }
+
+    /// The persisted pointer speed for `device_key`, or `None` when the user
+    /// never chose one (the mouse keeps its own speed).
+    #[must_use]
+    pub fn pointer_speed(&self, device_key: &str) -> Option<PointerSpeed> {
+        self.devices.get(device_key).and_then(|d| d.pointer_speed)
+    }
+
+    /// Record the pointer speed for `device_key`; the agent re-applies it
+    /// when the mouse reconnects.
+    pub fn set_pointer_speed(&mut self, device_key: &str, speed: PointerSpeed) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .pointer_speed = Some(speed);
+    }
+
+    /// The persisted press force for `device_key`'s force-sensing button, or
+    /// `None` when the user never chose one (the device keeps its own force).
+    #[must_use]
+    pub fn force_sensing(&self, device_key: &str) -> Option<u16> {
+        self.devices.get(device_key).and_then(|d| d.force_sensing)
+    }
+
+    /// Record the press force for `device_key`'s force-sensing button; the
+    /// agent re-applies it, clamped into the device's range, when the device
+    /// reconnects.
+    pub fn set_force_sensing(&mut self, device_key: &str, force: u16) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .force_sensing = Some(force);
+    }
+
+    /// The G-Shift layer of `device_key`, if not empty.
+    #[must_use]
+    pub fn gshift_overrides(&self, device_key: &str) -> Option<&BTreeMap<ButtonId, Action>> {
+        self.devices
+            .get(device_key)
+            .map(|d| &d.gshift_bindings)
+            .filter(|bindings| !bindings.is_empty())
+    }
+
+    /// Set or clear a G-Shift binding.
+    pub fn set_gshift_binding(
+        &mut self,
+        device_key: &str,
+        button: ButtonId,
+        action: Option<Action>,
+    ) {
+        let bindings = &mut self
+            .devices
+            .entry(device_key.to_string())
+            .or_default()
+            .gshift_bindings;
+        match action {
+            Some(action) => bindings.insert(button, action),
+            None => bindings.remove(&button),
+        };
+    }
+
+    /// Whether `device_key` uses G-Shift.
+    #[must_use]
+    pub fn uses_gshift(&self, device_key: &str) -> bool {
+        self.devices.get(device_key).is_some_and(|device| {
+            !device.gshift_bindings.is_empty()
+                || device.bindings.values().any(Binding::is_gshift)
+                || device
+                    .per_app_bindings
+                    .values()
+                    .flat_map(BTreeMap::values)
+                    .any(|action| *action == Action::GShift)
+        })
+    }
+
+    /// The stored choice, else host mode when a setting needs it.
+    #[must_use]
+    pub fn effective_onboard_memory(
+        &self,
+        device_key: &str,
+        layout: Option<&GamingLayout>,
+    ) -> Option<OnboardMemory> {
+        let device = self.devices.get(device_key)?;
+        if device.onboard_memory.is_some() {
+            return device.onboard_memory;
+        }
+        let layout = layout?;
+        let customized = |button: &ButtonId, binding: &Binding| {
+            layout.needs_host_mode(*button)
+                && (!matches!(binding, Binding::Single(_))
+                    || binding.click_action() != default_binding_on(Some(layout), *button))
+        };
+        let needs_host = device.report_rate.is_some()
+            || self.uses_gshift(device_key)
+            || device
+                .bindings
+                .iter()
+                .any(|(b, binding)| customized(b, binding))
+            || device
+                .per_app_bindings
+                .values()
+                .flatten()
+                .any(|(b, action)| customized(b, &Binding::Single(action.clone())));
+        needs_host.then_some(OnboardMemory::Off)
     }
 
     /// Record the SmartShift wheel config for `device_key`, so the agent can
@@ -360,6 +563,49 @@ impl Config {
             .enabled = enabled;
     }
 
+    /// The last of `device_key`'s keypad binding pages — its page count.
+    /// One page for any device that never had more.
+    #[must_use]
+    pub fn keypad_pages(&self, device_key: &str) -> KeypadPage {
+        self.devices
+            .get(device_key)
+            .map_or(KeypadPage::FIRST, |device| device.keypad_pages)
+    }
+
+    /// Give `device_key` pages `1..=last`. Shrinking drops every grid binding
+    /// on a removed page — device-wide and in each per-app overlay — so a
+    /// page re-added later starts empty instead of resurrecting old keys.
+    pub fn set_keypad_pages(&mut self, device_key: &str, last: KeypadPage) {
+        let device = self.devices.entry(device_key.to_string()).or_default();
+        device.keypad_pages = last;
+        let kept = |button: &ButtonId| button.grid_slot().is_none_or(|slot| slot.page <= last);
+        device.bindings.retain(|button, _| kept(button));
+        device.disabled_gestures.retain(|button, _| kept(button));
+        for overlay in device.per_app_bindings.values_mut() {
+            overlay.retain(|button, _| kept(button));
+        }
+    }
+
+    /// Whether any grid key on `page` of `device_key` is bound — device-wide
+    /// or in any per-app overlay — i.e. whether shrinking past `page`
+    /// ([`Self::set_keypad_pages`]) would drop a binding.
+    #[must_use]
+    pub fn keypad_page_binds(&self, device_key: &str, page: KeypadPage) -> bool {
+        let Some(device) = self.devices.get(device_key) else {
+            return false;
+        };
+        let on_page = |button: &ButtonId| button.grid_slot().is_some_and(|slot| slot.page == page);
+        device
+            .bindings
+            .iter()
+            .any(|(button, binding)| on_page(button) && *binding != Binding::Single(Action::None))
+            || device
+                .per_app_bindings
+                .values()
+                .flatten()
+                .any(|(button, action)| on_page(button) && *action != Action::None)
+    }
+
     /// The effective thumb-wheel sensitivity for `device_key`: the device's
     /// override when set, else the app-wide default.
     #[must_use]
@@ -381,5 +627,45 @@ impl Config {
             .entry(device_key.to_string())
             .or_default()
             .thumbwheel_sensitivity = sensitivity;
+    }
+
+    /// The effective momentum-scrolling settings for `device_key`: the
+    /// device's override when set, else the app-wide default.
+    #[must_use]
+    pub fn momentum_scrolling(&self, device_key: &str) -> MomentumScrolling {
+        self.devices
+            .get(device_key)
+            .and_then(|d| d.momentum_scrolling)
+            .unwrap_or(self.app_settings.momentum_scrolling)
+    }
+
+    /// Set (or clear, with `None`) `device_key`'s momentum-scrolling
+    /// override.
+    pub fn set_device_momentum_scrolling(
+        &mut self,
+        device_key: &str,
+        momentum: Option<MomentumScrolling>,
+    ) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .momentum_scrolling = momentum;
+    }
+
+    /// Whether `device_key`'s main wheel is smoothed through its diverted
+    /// HID++ reports
+    /// ([`DeviceConfig::smooth_wheel`](super::DeviceConfig::smooth_wheel)).
+    /// Unconfigured devices keep a native wheel.
+    #[must_use]
+    pub fn smooth_wheel(&self, device_key: &str) -> bool {
+        self.devices.get(device_key).is_some_and(|d| d.smooth_wheel)
+    }
+
+    /// Turn `device_key`'s diverted smooth wheel on or off.
+    pub fn set_smooth_wheel(&mut self, device_key: &str, enabled: bool) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .smooth_wheel = enabled;
     }
 }

@@ -292,6 +292,7 @@ impl crate::config::Config {
         };
         self.keyboard.bindings.values_mut().for_each(clear);
         for device in self.devices.values_mut() {
+            device.gshift_bindings.values_mut().for_each(clear);
             for binding in device.bindings.values_mut() {
                 binding.remove_macro_reference(id);
             }

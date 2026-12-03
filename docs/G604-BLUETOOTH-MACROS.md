@@ -1,5 +1,8 @@
 # G604 蓝牙宏工具（Windows）
 
+当前宏版合入上游 v0.9.0，添加设备时可选择指定的 Bolt / Unifying 接收器。升级保留宏库、宏 ID、动作和侧键绑定；配置由旧宏版的版本 8 迁移为版本 12。安装包中的 desktop、agent 和 overlay 必须一起升级。
+
+
 ## 安装与在线更新
 
 从 [inspirai-store/OpenLogi Releases](https://github.com/inspirai-store/OpenLogi/releases/latest) 下载 Windows x64 的 `.msi`，双击安装。安装位置为 `%LocalAppData%\Programs\OpenLogiMacros`，不需要管理员权限；开始菜单中打开 **OpenLogi G604 Macros**。此版本沿用之前便携版的 `%USERPROFILE%\.config\openlogi-dev`，宏绑定和恢复记录会保留。
@@ -12,7 +15,7 @@
 
 ### 构建和发布
 
-先提交源码，使用 Rust 1.98.0、WiX 6.0.2（含 UI 扩展）和 minisign 0.12，运行：
+先提交源码，使用 Rust 1.99.0 或更新版本、WiX 6.0.2（含 UI 扩展）和 minisign 0.12，运行：
 
 ```powershell
 scripts/g604-macros/build.ps1 -Installer -SigningKey 'C:\path-outside-repository\update.key'
@@ -30,10 +33,10 @@ GitHub 的 **G604 Windows release** 工作流使用 `G604_UPDATE_SIGNING_KEY` se
 
 公开 fork：<https://github.com/inspirai-store/OpenLogi>，功能分支为 `feat/g604-bluetooth-macros`。
 
-Windows x64 编译需要 Git、Rust 1.98.0、Visual Studio C++ Build Tools 和 Windows SDK。在源码根目录运行：
+Windows x64 编译需要 Git、Rust 1.99.0 或更新版本、Visual Studio C++ Build Tools 和 Windows SDK。在源码根目录运行：
 
 ```powershell
-rustup toolchain install 1.98.0 --component rustfmt --component clippy
+rustup toolchain install stable --component rustfmt --component clippy
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/g604-macros/build.ps1
 ```
 
@@ -126,8 +129,8 @@ JSON 导出当前编辑的宏，导入接受单个宏定义；导入文件大小
 
 ```powershell
 $env:OPENLOGI_PROFILE = 'dev'
-cargo +1.98.0 run -p openlogi-agent --example g604_recovery -- status
-cargo +1.98.0 run -p openlogi-agent --example g604_recovery -- restore
+cargo +stable run -p openlogi-agent --example g604_recovery -- status
+cargo +stable run -p openlogi-agent --example g604_recovery -- restore
 ```
 
 这些命令依赖正在运行且协议兼容的 agent，不直接访问 HID，也不生成键盘输入。不要手工删除恢复记录来跳过恢复。
@@ -136,6 +139,6 @@ cargo +1.98.0 run -p openlogi-agent --example g604_recovery -- restore
 
 配置版本由 7 升到 8，迁移后旧绑定保持有效，宏库为空。IPC 从 34 升到 35，Action、按钮标识、RPC 和相关枚举均追加在末尾，旧字节契约保留。
 
-已在 Windows / Rust 1.98.0 下执行受影响包的测试、格式检查、Clippy、IPC 固定字节测试和配置迁移检查。Linux 和 macOS 的新增执行入口返回暂不支持；本次未运行这两个平台的编译或 CI，不能据此声称跨平台构建已通过。
+旧版验收记录：已在 Windows / Rust 1.98.0 下执行受影响包的测试、格式检查、Clippy、IPC 固定字节测试和配置迁移检查。Linux 和 macOS 的新增执行入口返回暂不支持；本次未运行这两个平台的编译或 CI，不能据此声称跨平台构建已通过。
 
 源码分支：`feat/g604-bluetooth-macros`，基线 `4863a45e256d80404b95232b513793cbccb5d6d6`。早期实机测试使用未签名的调试构建；公开 fork 的打包脚本生成未签名的 Release 构建，提交编号及构建模式记录在包内 `manifest.json` 中。无需安装驱动或启动游戏。

@@ -3,16 +3,18 @@ use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, bail};
 use clap::Parser;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2_hasher::Sha2Hasher;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 // The manifest advertises the identity the shipped bundle is stamped with, so
 // both come from one constant.
 use openlogi_core::brand::APP_ID;
+use openlogi_core::update_feed::MANIFEST_FILE_NAME;
 
-const CHANNEL: &str = "stable";
-const MACOS_MINIMUM_OS_VERSION: &str = "13.0";
+use crate::support::release_tag::ReleaseTag;
+use crate::support::update_feed::{self, BASE_URL_ENV, MACOS_MINIMUM_OS_VERSION};
+
 /// Windows 10+. Informational — the client updater doesn't gate on it today,
 /// and everything that can run OpenLogi reports at least 10.0.
 const WINDOWS_MINIMUM_OS_VERSION: &str = "10.0";
@@ -22,28 +24,29 @@ pub(crate) struct Args {
     /// Directory containing release artifacts.
     #[arg(long, default_value = "dist")]
     dist: PathBuf,
-    /// Output manifest path.
-    #[arg(long, default_value = "dist/latest.json")]
-    output: PathBuf,
+    /// Root of the tree to upload to the update host. The manifest goes into
+    /// the release's feed record directory under it. Keep it out of
+    /// `--dist`, whose contents are uploaded as release assets.
+    #[arg(long, default_value = ".release/stage")]
+    stage: PathBuf,
     /// Release tag, for example `v0.2.0`.
     #[arg(long, env = "GITHUB_REF_NAME")]
     tag: String,
     /// Public update base URL, for example `https://updates.openlogi.org`.
-    #[arg(
-        long,
-        env = "OPENLOGI_UPDATE_BASE_URL",
-        default_value = "https://updates.openlogi.org"
-    )]
+    #[arg(long, env = BASE_URL_ENV, default_value = "https://updates.openlogi.org")]
     base_url: String,
-    /// GitHub owner/repository. Serve artifacts directly from this release.
+    /// GitHub owner/repository used by a fork's release assets.
     #[arg(long)]
     github_repository: Option<String>,
-    /// Explicit semver for a fork tag such as `g604-0.8.12`.
+    /// Semantic version when the fork uses a product-specific tag.
     #[arg(long)]
     version: Option<String>,
-    /// Require a Windows MSI instead of the upstream DMG artifact set.
+    /// Emit only Windows artifacts for the standalone macro fork.
     #[arg(long)]
     windows_only: bool,
+    /// Explicit manifest destination for a GitHub release.
+    #[arg(long)]
+    output: Option<PathBuf>,
     /// Also emit the per-arch Windows `.msi`/`.zip` entries. Off by default so
     /// the manifest can never reference objects the release workflow's R2
     /// upload step doesn't ship. The release workflow passes it and ships the
@@ -53,30 +56,37 @@ pub(crate) struct Args {
     include_windows: bool,
 }
 
-#[derive(Serialize)]
-struct Manifest {
+/// The built-in update engine's manifest. A release's feed record holds the
+/// one for that release alone; `release channels` serves it from a channel
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Manifest {
     schema_version: u8,
-    app_id: &'static str,
-    version: String,
-    tag: String,
-    channel: &'static str,
+    app_id: String,
+    pub(super) version: String,
+    pub(super) tag: String,
+    /// The channel the file is served on. A release's own record names the
+    /// release's channel; `release channels` renames it to the directory's.
+    pub(super) channel: String,
     published_at: String,
     release_url: String,
     assets: Vec<Asset>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Asset {
     name: String,
     url: String,
     signature_url: String,
-    os: &'static str,
+    os: String,
     arch: String,
-    format: &'static str,
-    content_type: &'static str,
+    format: String,
+    content_type: String,
     size: u64,
     sha256: String,
-    minimum_os_version: &'static str,
+    minimum_os_version: String,
 }
 
 /// The per-OS constants of an updater-relevant artifact, derived from its file
@@ -91,40 +101,14 @@ struct Classified {
 }
 
 pub(crate) fn run(args: &Args) -> Result<()> {
-    let version = args
-        .version
-        .clone()
-        .unwrap_or_else(|| args.tag.strip_prefix('v').unwrap_or(&args.tag).to_string());
-    let (release_base, release_url) = if let Some(repository) = &args.github_repository {
-        if repository.split('/').count() != 2
-            || repository.split('/').any(|part| {
-                part.is_empty()
-                    || !part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-            })
-        {
-            bail!("GitHub repository must be owner/repository");
-        }
-        (
-            format!(
-                "https://github.com/{repository}/releases/download/{}",
-                args.tag
-            ),
-            format!("https://github.com/{repository}/releases/tag/{}", args.tag),
-        )
-    } else {
-        (
-            format!(
-                "{}/releases/{}",
-                args.base_url.trim_end_matches('/'),
-                args.tag
-            ),
-            format!(
-                "https://github.com/AprilNEA/OpenLogi/releases/tag/{}",
-                args.tag
-            ),
-        )
+    let version_tag = args.version.as_ref().map(|version| format!("v{version}"));
+    let tag = ReleaseTag::parse(version_tag.as_deref().unwrap_or(&args.tag))?;
+    let (release_base, release_url) = match &args.github_repository {
+        Some(repository) => update_feed::github_release_urls(repository, &args.tag)?,
+        None => (
+            update_feed::release_url(&args.base_url, &tag),
+            update_feed::release_page_url(&tag),
+        ),
     };
     let mut assets = collect_assets(
         &args.dist,
@@ -146,10 +130,10 @@ pub(crate) fn run(args: &Args) -> Result<()> {
 
     let manifest = Manifest {
         schema_version: 1,
-        app_id: APP_ID,
-        version,
+        app_id: APP_ID.to_owned(),
+        version: tag.version().to_string(),
         tag: args.tag.clone(),
-        channel: CHANNEL,
+        channel: tag.channel().as_str().to_owned(),
         published_at: OffsetDateTime::from(SystemTime::now())
             .format(&Rfc3339)
             .context("could not format current timestamp")?,
@@ -157,15 +141,32 @@ pub(crate) fn run(args: &Args) -> Result<()> {
         assets,
     };
 
-    if let Some(parent) = args.output.parent() {
-        fs_err::create_dir_all(parent)
-            .with_context(|| format!("could not create manifest directory {}", parent.display()))?;
+    let output = args.output.clone().unwrap_or_else(|| {
+        args.stage
+            .join(update_feed::record_dir(&tag))
+            .join(MANIFEST_FILE_NAME)
+    });
+    manifest.write(&output)?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+impl Manifest {
+    /// The manifest as the update host serves it.
+    pub(super) fn render(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)? + "\n")
     }
-    fs_err::write(
-        &args.output,
-        serde_json::to_string_pretty(&manifest)? + "\n",
-    )
-    .with_context(|| format!("could not write manifest to {}", args.output.display()))
+
+    /// Write [`Self::render`] to `path`, creating its directory.
+    pub(super) fn write(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs_err::create_dir_all(parent).with_context(|| {
+                format!("could not create manifest directory {}", parent.display())
+            })?;
+        }
+        fs_err::write(path, self.render()?)
+            .with_context(|| format!("could not write manifest to {}", path.display()))
+    }
 }
 
 fn collect_assets(dist: &Path, release_base: &str, include_windows: bool) -> Result<Vec<Asset>> {
@@ -198,10 +199,10 @@ fn collect_assets(dist: &Path, release_base: &str, include_windows: bool) -> Res
             name: name.to_string(),
             url: format!("{release_base}/{name}"),
             signature_url: format!("{release_base}/{signature_name}"),
-            os: classified.os,
+            os: classified.os.to_owned(),
             arch: classified.arch,
-            format: classified.format,
-            content_type: classified.content_type,
+            format: classified.format.to_owned(),
+            content_type: classified.content_type.to_owned(),
             size: path
                 .metadata()
                 .with_context(|| format!("could not stat {}", path.display()))?
@@ -209,7 +210,7 @@ fn collect_assets(dist: &Path, release_base: &str, include_windows: bool) -> Res
             sha256: path
                 .sha256()
                 .with_context(|| format!("could not hash artifact {}", path.display()))?,
-            minimum_os_version: classified.minimum_os_version,
+            minimum_os_version: classified.minimum_os_version.to_owned(),
         });
     }
     assets.sort_by(|a, b| a.name.cmp(&b.name));

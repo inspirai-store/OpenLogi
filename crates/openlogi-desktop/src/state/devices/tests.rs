@@ -4,16 +4,17 @@ use openlogi_core::device::{
 };
 
 use crate::services::assets::AssetResolver;
+use crate::services::i18n::LOCALE_LOCK;
 
 use std::collections::HashSet;
 
 use super::{
     Camera, Capabilities, DeviceIdentity, DeviceKind, DeviceModelInfo, DeviceRecord,
-    DeviceTransports, append_offline_known, build_device_list, direct_key_prefix, effective_kind,
-    fold_by_inventory_key, offline_record, pick_initial_device,
+    DeviceTransports, adopt_transient_record, append_offline_known, build_device_list,
+    direct_key_prefix, effective_kind, fold_by_inventory_key, offline_record, pick_initial_device,
 };
 use crate::state::inventory::adopt_routes;
-use openlogi_core::hid::Dpi;
+use openlogi_core::hid::{DeviceRoute, Dpi, ReceiverBrand};
 
 fn paired_device_no_model_info(slot: u8, wpid: Option<u16>) -> PairedDevice {
     PairedDevice {
@@ -25,6 +26,8 @@ fn paired_device_no_model_info(slot: u8, wpid: Option<u16>) -> PairedDevice {
         battery: None,
         model_info: None,
         capabilities: None,
+        settings_revision: 0,
+        hidpp10: false,
     }
 }
 
@@ -57,6 +60,8 @@ fn direct_inventory(model_info: DeviceModelInfo) -> DeviceInventory {
             battery: None,
             model_info: Some(model_info),
             capabilities: Some(Capabilities::presumed_from_kind(DeviceKind::Mouse)),
+            settings_revision: 0,
+            hidpp10: false,
         }],
     }
 }
@@ -88,6 +93,8 @@ fn receiver_inventory() -> DeviceInventory {
                 extended_model_id: 2,
             }),
             capabilities: Some(Capabilities::presumed_from_kind(DeviceKind::Mouse)),
+            settings_revision: 0,
+            hidpp10: false,
         }],
     }
 }
@@ -120,6 +127,8 @@ fn cabled_inventory() -> DeviceInventory {
                 extended_model_id: 2,
             }),
             capabilities: Some(Capabilities::presumed_from_kind(DeviceKind::Mouse)),
+            settings_revision: 0,
+            hidpp10: false,
         }],
     }
 }
@@ -148,6 +157,49 @@ fn one_mouse_on_two_routes_is_one_record() {
     assert_eq!(records[0].config_key, "unit:6be9d300");
 }
 
+#[test]
+fn records_keep_the_registered_receiver_family() {
+    for (product_id, expected) in [
+        (0xc52b, ReceiverBrand::Unifying),
+        (0xc537, ReceiverBrand::Nano),
+        (0xc547, ReceiverBrand::Lightspeed),
+        (0xc548, ReceiverBrand::Bolt),
+    ] {
+        let mut inventory = inventory_with(vec![paired_device_no_model_info(1, None)]);
+        inventory.receiver.product_id = product_id;
+        let records = records_from(&Config::default(), &[inventory]);
+
+        assert_eq!(records[0].receiver_brand, Some(expected));
+    }
+}
+
+/// The family names the receiver behind the route, so an adopted card takes
+/// it from the live sighting together with the route: a mouse last seen on a
+/// Lightspeed receiver and now on its cable has no receiver family.
+#[test]
+fn an_adopted_card_takes_its_receiver_family_from_the_live_route() {
+    let mut known = online_record("unit:6be9d300");
+    known.route = Some(DeviceRoute::Unifying {
+        receiver_uid: "DA2699E1".to_string(),
+        slot: 1,
+    });
+    known.receiver_brand = Some(ReceiverBrand::Lightspeed);
+    let cable = DeviceRoute::Direct {
+        vendor_id: 0x046d,
+        product_id: 0xc08d,
+    };
+    let mut live = online_record("direct:046d:c08d:6be9d300");
+    live.route = Some(cable.clone());
+
+    let adopted = adopt_transient_record(&known, live);
+
+    assert_eq!(adopted.route, Some(cable));
+    assert_eq!(
+        adopted.receiver_brand, None,
+        "a cable has no receiver family"
+    );
+}
+
 fn online_record(key: &str) -> DeviceRecord {
     DeviceRecord {
         config_key: key.to_string(),
@@ -160,18 +212,23 @@ fn online_record(key: &str) -> DeviceRecord {
         asset: None,
         model_info: None,
         codename: None,
+        wpid: None,
         serial_number: None,
         unit_id: [1; 4],
         driver_id: None,
         registry_model_id: None,
         route: None,
+        receiver_brand: None,
         capture_id: None,
         kind: DeviceKind::Mouse,
         capabilities: Some(Capabilities::presumed_from_kind(DeviceKind::Mouse)),
+        hidpp10: false,
         light_capabilities: None,
         slot: 1,
         online: true,
         battery: None,
+        settings_revision: 0,
+        stale_pairings: Vec::new(),
     }
 }
 
@@ -198,6 +255,36 @@ fn folding_two_records_of_one_device_keeps_the_online_one() {
         assert_eq!(
             record.route_key, "unit:6be9d300",
             "the live record's route survives, live_first = {live_first}"
+        );
+    }
+}
+
+#[test]
+fn folding_two_routes_keeps_the_leftover_pairings() {
+    // A live direct link replacing the receiver record must not drop the
+    // receiver's leftover slots, or the card stops offering their cleanup.
+    let leftover = DeviceRoute::Bolt {
+        receiver_uid: "aabb".to_string(),
+        slot: 2,
+    };
+    for live_first in [true, false] {
+        let live = online_record("unit:6be9d300");
+        let mut asleep = online_record("unit:6be9d300");
+        asleep.online = false;
+        asleep.stale_pairings = vec![leftover.clone()];
+        let list = if live_first {
+            vec![live, asleep]
+        } else {
+            vec![asleep, live]
+        };
+
+        let folded = fold_by_inventory_key(list);
+        let record = &folded["unit:6be9d300"];
+        assert!(record.online, "live_first = {live_first}");
+        assert_eq!(
+            record.stale_pairings,
+            std::slice::from_ref(&leftover),
+            "live_first = {live_first}"
         );
     }
 }
@@ -269,6 +356,17 @@ fn mouse_identity(name: &str) -> DeviceIdentity {
             haptic_panel: false,
             dpi_gestures: false,
             fn_lock: false,
+            os_layout: false,
+            report_rate: false,
+            backlight: false,
+            easy_switch: false,
+            virtual_thumbwheel: false,
+            pointer_scaling: false,
+            force_sensing: false,
+            disable_keys: false,
+            onboard_profiles: false,
+            button_spy: false,
+            sidetone: false,
         },
         light_capabilities: None,
         model_info: None,
@@ -341,6 +439,8 @@ fn no_model_info_falls_back_to_slot_when_no_wpid() {
 
 #[test]
 fn no_model_info_display_name_falls_back_to_slot() {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
     let inv = inventory_with(vec![paired_device_no_model_info(2, Some(0x4051))]);
     let resolver = AssetResolver::new();
     let list = build_device_list(&[inv], &[], &resolver, &Config::default(), &[]);
@@ -349,6 +449,8 @@ fn no_model_info_display_name_falls_back_to_slot() {
 
 #[test]
 fn saved_custom_name_identifies_the_device_without_replacing_its_model_name() {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
     let inv = inventory_with(vec![paired_device_no_model_info(2, Some(0x4051))]);
     let mut config = Config::default();
     config.set_device_custom_name("receiver:da2699e1:slot:2", Some("Office keyboard".into()));

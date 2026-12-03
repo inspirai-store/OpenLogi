@@ -17,6 +17,7 @@ mod category;
 mod control;
 mod defaults;
 mod effect;
+mod gaming;
 mod gesture;
 mod key_combo;
 mod swipe;
@@ -25,21 +26,24 @@ mod value;
 #[cfg(test)]
 mod tests;
 
-pub use action::{Action, WorkflowStep};
+pub use action::{Action, HeldKeys, WorkflowStep};
 pub use action_ring::{
-    ActionRingConfig, ActionRingEntry, ActionRingIcon, ActionRingLayout, ActionRingSlot,
-    RingAction, RingActionError,
+    ActionRingConfig, ActionRingEntry, ActionRingIcon, ActionRingLayout, ActionRingSize,
+    ActionRingSlot, RingAction, RingActionError,
 };
 pub use application_target::{ApplicationTarget, ApplicationTargetError};
-pub use button::{ButtonId, ParseButtonIdError};
+pub use button::{ButtonId, GridKey, GridSlot, KeypadPage, ParseButtonIdError};
 pub use category::Category;
 pub use control::{Cid, KNOWN_CONTROLS, KnownControl, UNKNOWN_CONTROL_TRANSLATION_KEY};
-pub use defaults::{default_binding, default_binding_for, default_gesture_binding};
+pub use defaults::{
+    default_binding, default_binding_for, default_binding_on, default_gesture_binding,
+};
 pub use effect::{Effect, MediaKey, MouseButton, NativeAction, Script, Shortcut};
+pub use gaming::{G502_LIGHTSPEED, GamingButtons, GamingLayout, STANDARD_BUTTONS, Slot};
 pub use gesture::GestureDirection;
 pub use key_combo::{KeyCombo, KeyComboParseError, KeyboardUsage, KeyboardUsageError};
 pub use swipe::{
-    GESTURE_HOLD_FOR_SWIPE, GESTURE_SWIPE_DEADZONE, GESTURE_SWIPE_THRESHOLD, SwipeAccumulator,
-    detect_swipe,
+    GESTURE_HOLD_FOR_SWIPE, GESTURE_REARM_PAUSE, GESTURE_REPEAT_DISTANCE, GESTURE_SWIPE_DEADZONE,
+    GESTURE_SWIPE_THRESHOLD, SwipeAccumulator, detect_swipe,
 };
-pub use value::{Binding, LONG_PRESS_THRESHOLD, LongPressBinding};
+pub use value::{Binding, HeldWheel, LONG_PRESS_THRESHOLD, LongPressBinding, WheelHoldBinding};

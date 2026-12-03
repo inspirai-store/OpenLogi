@@ -2,6 +2,7 @@
 
 use crate::state::AppState;
 use crate::ui::components::ProfileTab;
+use crate::ui::theme::FocusRingStyle as _;
 use crate::ui::theme::{self, ACCENT_BLUE, Palette, Typography as _};
 use gpui::{
     ClickEvent, Context, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
@@ -23,7 +24,11 @@ pub(super) fn section_indices(sliders: &[ControlSlider], lens: bool) -> Vec<usiz
         .filter(|(_, s)| {
             matches!(
                 s.control,
-                CameraControl::Zoom | CameraControl::Focus | CameraControl::Exposure
+                CameraControl::Zoom
+                    | CameraControl::Pan
+                    | CameraControl::Tilt
+                    | CameraControl::Focus
+                    | CameraControl::Exposure
             ) == lens
         })
         .map(|(ix, _)| ix)
@@ -137,17 +142,21 @@ pub(super) fn control_row(
                 .child(Slider::new(slider.slider.slider()).horizontal()),
         )
         .child(
-            div()
+            BaseButton::new(("camera-control-value", ix))
                 .w(px(36.))
                 .flex_shrink_0()
-                .text_right()
+                .justify_end()
                 .text_body()
                 .text_color(if dimmed {
                     pal.text_muted
                 } else {
                     rgb(ACCENT_BLUE).into()
                 })
-                .child(format!("{value}")),
+                .accessibility_label(tr!("camera.set_value_label", label => slider.label.clone()))
+                .child(format!("{value}"))
+                .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                    panel.open_value_dialog(ix, window, cx);
+                })),
         );
 
     // Every row carries the trailing Auto column — empty for controls without
@@ -177,7 +186,7 @@ pub(super) fn control_row(
                     pal.control
                 })
                 .hover(move |s| s.bg(chip_hover_fill(on, pal)))
-                .focus_visible(move |s| s.bg(chip_hover_fill(on, pal)))
+                .focus_visible(move |s| s.focus_ring(pal))
                 .child(tr!("common.auto"))
                 .on_click(cx.listener(move |panel, _: &ClickEvent, _window, cx| {
                     panel.toggle_auto(auto_ix, cx);
@@ -237,7 +246,7 @@ fn frequency_row(
                     pal.control
                 })
                 .hover(move |s| s.bg(chip_hover_fill(active, pal)))
-                .focus_visible(move |s| s.bg(chip_hover_fill(active, pal)))
+                .focus_visible(move |s| s.focus_ring(pal))
                 .child(label)
                 .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
                     let (Some(key), Some(uid)) = (panel.key.clone(), panel.uid.clone()) else {
@@ -309,7 +318,7 @@ fn binary_control_row(
                     pal.control
                 })
                 .hover(move |s| s.bg(chip_hover_fill(on, pal)))
-                .focus_visible(move |s| s.bg(chip_hover_fill(on, pal)))
+                .focus_visible(move |s| s.focus_ring(pal))
                 .child(if on {
                     tr!("common.on")
                 } else {
@@ -344,7 +353,7 @@ pub(super) fn reset_button(cx: &mut Context<CameraControlsPanel>) -> gpui::Div {
             .border_color(pal.border)
             .bg(pal.control)
             .hover(|s| s.bg(pal.control_hover))
-            .focus_visible(|s| s.bg(pal.control_hover))
+            .focus_visible(move |s| s.focus_ring(pal))
             .text_caption()
             .text_color(pal.text_muted)
             .child(tr!("camera.reset_to_defaults"))
@@ -373,6 +382,8 @@ fn builtin_label(id: &str) -> SharedString {
 pub(super) fn control_label(control: CameraControl) -> SharedString {
     match control {
         CameraControl::Zoom => tr!("common.zoom"),
+        CameraControl::Pan => tr!("camera.pan"),
+        CameraControl::Tilt => tr!("camera.tilt"),
         CameraControl::Focus => tr!("camera.focus"),
         CameraControl::Exposure => tr!("camera.exposure"),
         CameraControl::PowerLineFrequency => tr!("camera.anti_flicker"),
@@ -381,6 +392,8 @@ pub(super) fn control_label(control: CameraControl) -> SharedString {
         CameraControl::Contrast => tr!("camera.contrast"),
         CameraControl::Saturation => tr!("camera.saturation"),
         CameraControl::Sharpness => tr!("camera.sharpness"),
+        CameraControl::Gain => tr!("camera.gain"),
+        CameraControl::BacklightCompensation => tr!("camera.backlight_compensation"),
         CameraControl::WhiteBalance => tr!("camera.white_balance"),
         CameraControl::Tint => tr!("camera.tint"),
     }

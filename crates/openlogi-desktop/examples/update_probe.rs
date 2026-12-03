@@ -10,7 +10,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let version = std::env::args()
         .nth(1)
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
-    let engine = UpdateEngine::new(source::new(), source::config(Version::parse(&version)?));
+    let engine = UpdateEngine::new(
+        source::for_channel(
+            openlogi_core::update_feed::UpdateChannel::Stable,
+            source::UPDATE_BASE_URL,
+        ),
+        source::config(Version::parse(&version)?),
+    );
     if let Some(release) = engine.check()? {
         println!("Available: {} {}", release.version, release.asset.url);
         if std::env::args().any(|arg| arg == "--download") {

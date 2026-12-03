@@ -59,18 +59,57 @@ fn open_error(error: async_hid::HidError) -> BackendError {
         #[cfg(target_os = "macos")]
         BackendError::Backend(message) => {
             let hint = if crate::permissions::has_access() {
-                "Input Monitoring is granted to this process — another app may \
-                 hold the device exclusively, or macOS is serving a stale \
-                 permission session (log out and back in)"
+                GRANTED_OPEN_HINT.to_owned()
             } else {
-                "Input Monitoring is NOT granted to this process; grant it to \
-                 OpenLogi Agent under System Settings → Privacy & Security → \
-                 Input Monitoring"
+                missing_grant_hint(process_is_agent())
             };
             BackendError::Backend(format!("{message}: {hint}"))
         }
         other => other,
     }
+}
+
+/// What a failed open means once Input Monitoring is granted: another client
+/// opened the device with `kIOHIDOptionsTypeSeizeDevice`, or macOS is serving a
+/// stale permission session.
+///
+/// Name the two holders users actually hit. Logi Options+ is the obvious one.
+/// Karabiner-Elements seizes every device it modifies (keyboards by default),
+/// and a seize covers the whole `IOHIDDevice`. A Bluetooth-direct keyboard is
+/// one `IOHIDDevice` whose HID++ collection sits beside the keyboard
+/// collections, so the seize blocks our non-exclusive open too. A receiver
+/// exposes HID++ on its own USB interface, a separate `IOHIDDevice`, which is
+/// why this conflict is Bluetooth-specific.
+#[cfg(any(target_os = "macos", test))]
+const GRANTED_OPEN_HINT: &str = "Input Monitoring is granted to this process — another app may \
+     hold the device exclusively (quit Logi Options+; in Karabiner-Elements → Settings → \
+     Devices, turn off \"Modify events\" for this device), or macOS is serving a stale \
+     permission session (log out and back in)";
+
+/// Where a missing Input Monitoring grant has to be made. macOS judges the
+/// responsible process: the agent helper's own bundle for the shipped agent,
+/// but the launching app — usually a terminal — for a CLI command that opens
+/// devices directly.
+#[cfg(any(target_os = "macos", test))]
+fn missing_grant_hint(process_is_agent: bool) -> String {
+    let target = if process_is_agent {
+        openlogi_core::brand::Helper::Agent.display_name()
+    } else {
+        "the app that launched this command (for example Terminal)"
+    };
+    format!(
+        "Input Monitoring is NOT granted to this process; grant it to {target} under \
+         System Settings → Privacy & Security → Input Monitoring"
+    )
+}
+
+/// Whether this process is the agent helper, by its executable name.
+#[cfg(target_os = "macos")]
+fn process_is_agent() -> bool {
+    std::env::current_exe().is_ok_and(|exe| {
+        exe.file_name()
+            .is_some_and(|name| name == openlogi_core::brand::Helper::Agent.executable())
+    })
 }
 
 /// `DeviceId` is an opaque OS handle (a hidraw path, a Windows device path, an
@@ -187,18 +226,28 @@ use windows::normalize_collection_path;
 ///
 /// `long_only` marks a transport that exposes *only* the long report — no
 /// short-report (`0x10`) collection — so short HID++ requests must be
-/// up-converted to long (handled by the `hidpp` channel). BLE-direct devices on
-/// macOS are long-only; USB / receiver / wired-keyboard devices carry both.
+/// up-converted to long (handled by the `hidpp` channel). BLE-direct devices and
+/// the G733 headset's interface are long-only; USB / receiver / wired-keyboard
+/// devices carry both. On Windows a long-only collection is therefore never
+/// paired with a short sibling collection.
 /// Keeping the flag in this table means a new long-only transport is a
 /// single-line addition here, with no second site to update.
 ///
 /// Filtering on these pairs gives us one HID node per physical HID++ device on
 /// every supported OS, without reading report descriptors (`async-hid 0.4`
 /// only exposes those on Linux).
-const HIDPP_LONG_COLLECTIONS: [(u16, u16, bool); 3] = [
+const HIDPP_LONG_COLLECTIONS: [(u16, u16, bool); 4] = [
     (0xff00, 0x0002, false),
     (0xff43, 0x0202, true),
     (0xff43, 0x0602, false),
+    // Wired MX Creative Keypad. Only this vendor pair is listed so the device
+    // enumerates as one HID++ node. On macOS its five collections share one
+    // registry entry and accept standard short/long framing on any handle
+    // (measured live), so its vendor reports — grid-key input 0x13 and LCD
+    // image output 0x14 — ride this node too. Windows gives them the sibling
+    // collections 0x1a08 and 0x1a10, which `windows::WindowsHidppChannel`
+    // pairs by usage (#2281).
+    (0xff43, 0x1a02, false),
 ];
 
 /// Whether `(usage_page, usage_id)` is one of the HID++ long-report collections.
@@ -211,19 +260,6 @@ fn is_hidpp_long_collection(usage_page: u16, usage_id: u16) -> bool {
 /// Whether the matched HID++ collection exposes only the long report, so short
 /// requests must be re-framed as long (done in the `hidpp` channel). `false` for
 /// pages not in [`HIDPP_LONG_COLLECTIONS`].
-// Windows routes short vs long by report id over the composite channel
-// (WindowsHidppChannel), so the long-only up-conversion path — and thus this
-// helper — is only reached off Windows. Still compiled + unit-tested there.
-// Not `expect`: the lint fires in the `--lib` build and not in the `--test`
-// one, so an expectation is always unfulfilled for one of them.
-#[cfg_attr(
-    target_os = "windows",
-    expect(clippy::allow_attributes, reason = "see above"),
-    allow(
-        dead_code,
-        reason = "long-only up-conversion is the non-Windows AsyncHidChannel path"
-    )
-)]
 fn is_long_only_collection(usage_page: u16, usage_id: u16) -> bool {
     HIDPP_LONG_COLLECTIONS
         .iter()

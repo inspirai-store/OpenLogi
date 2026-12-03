@@ -258,7 +258,10 @@ mod tests {
         let mut second = MacroOutput::default();
         first.post(1, &MacroEvent::Down(key)).unwrap();
         check(true);
-        let legacy = crate::press_hold(&"F13".parse().unwrap());
+        let legacy = crate::press_hold(
+            &"F13".parse().unwrap(),
+            openlogi_core::binding::HeldKeys::WholeChord,
+        );
         second.post(1, &MacroEvent::Down(key)).unwrap();
         first.cleanup(1).unwrap();
         check(true);

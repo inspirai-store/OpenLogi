@@ -8,7 +8,8 @@ fn windows_only_github_manifest_uses_signed_msi_and_explicit_version() {
     fs_err::write(dist.path().join(format!("{name}.minisig")), b"signature").unwrap();
     let args = Args {
         dist: dist.path().into(),
-        output: dist.path().join("latest.json"),
+        output: Some(dist.path().join("latest.json")),
+        stage: dist.path().join("stage"),
         tag: "g604-0.8.12".into(),
         base_url: "https://unused.example".into(),
         github_repository: Some("inspirai-store/OpenLogi".into()),
@@ -18,7 +19,7 @@ fn windows_only_github_manifest_uses_signed_msi_and_explicit_version() {
     };
     run(&args).unwrap();
     let manifest: serde_json::Value =
-        serde_json::from_slice(&fs_err::read(&args.output).unwrap()).unwrap();
+        serde_json::from_slice(&fs_err::read(args.output.as_ref().unwrap()).unwrap()).unwrap();
     assert_eq!(manifest["version"], "0.8.12");
     assert_eq!(
         manifest["assets"][0]["url"],
@@ -35,14 +36,12 @@ fn collect_assets_requires_minisign_signature_for_each_dmg() {
     let dist = tempfile::tempdir().unwrap();
     fs_err::write(dist.path().join("OpenLogi-v1.2.3-macos-arm64.dmg"), b"dmg").unwrap();
 
-    assert!(
-        collect_assets(
-            dist.path(),
-            "https://updates.example/releases/v1.2.3",
-            false
-        )
-        .is_err()
-    );
+    collect_assets(
+        dist.path(),
+        "https://updates.example/releases/v1.2.3",
+        false,
+    )
+    .unwrap_err();
 }
 
 #[test]
@@ -112,12 +111,12 @@ fn collect_assets_includes_windows_msi_and_zip_per_arch() {
         .iter()
         .find(|a| a.name.ends_with("x86_64.msi"))
         .unwrap();
-    assert_eq!((msi.arch.as_str(), msi.format), ("x86_64", "msi"));
+    assert_eq!((msi.arch.as_str(), msi.format.as_str()), ("x86_64", "msi"));
     let zip = assets
         .iter()
         .find(|a| a.name.ends_with("x86_64.zip"))
         .unwrap();
-    assert_eq!((zip.arch.as_str(), zip.format), ("x86_64", "zip"));
+    assert_eq!((zip.arch.as_str(), zip.format.as_str()), ("x86_64", "zip"));
     assert!(assets.iter().any(|a| a.arch == "arm64"));
 }
 

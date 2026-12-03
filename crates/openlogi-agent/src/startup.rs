@@ -11,11 +11,12 @@ use futures::StreamExt as _;
 use futures::stream::{self, Stream};
 
 use openlogi_agent_core::action_ring::ActionRingManager;
+use openlogi_agent_core::backlight_overlay::BacklightOverlayManager;
 use openlogi_agent_core::event_monitor::EventMonitor;
 use openlogi_agent_core::observable::ObservableState;
 use openlogi_agent_core::orchestrator::{Orchestrator, SharedHandles};
 use openlogi_agent_core::runtime::scroll::{ScrollInputHandle, ScrollRuntime};
-use openlogi_agent_core::runtime::{ActionDispatcher, ActionRuntime};
+use openlogi_agent_core::runtime::{ActionDispatcher, ActionRequest, ActionRuntime};
 use openlogi_agent_core::watchers::shutdown::{StopOutcome, WatcherHandle};
 use openlogi_agent_core::watchers::{self, gesture::GestureOutputs};
 use openlogi_core::config::Config;
@@ -35,6 +36,7 @@ pub(crate) struct Core {
     pub(crate) observable: Arc<ObservableState>,
     pub(crate) event_monitor: Arc<EventMonitor>,
     pub(crate) inputs: InputServices,
+    pub(crate) backlight_overlay: BacklightOverlayManager,
     pub(crate) ring_haptics: server::RingHapticPlayer,
     /// Client declarations forwarded by the IPC server — the dormancy gate's
     /// demand channel. It buffers, so a declaration that lands before the
@@ -64,6 +66,7 @@ pub(crate) async fn bootstrap(
     let shared = orchestrator.lock().await.shared();
     let inputs = InputServices::start(&shared, Arc::clone(&observable))?;
     inputs.dispatcher.macros().configure(macro_config);
+    let backlight_overlay = BacklightOverlayManager::default();
 
     // Shared between the hook callback (which mirrors events into it) and
     // the IPC server (which the GUI polls); the janitor turns it back off.
@@ -82,8 +85,8 @@ pub(crate) async fn bootstrap(
         Arc::clone(&observable),
         Arc::clone(&pairing),
         Arc::clone(&event_monitor),
-        &inputs,
-        shutdown,
+        (&inputs, shutdown),
+        backlight_overlay.clone(),
     );
     Some(Core {
         orchestrator,
@@ -91,6 +94,7 @@ pub(crate) async fn bootstrap(
         observable,
         event_monitor,
         inputs,
+        backlight_overlay,
         ring_haptics,
         demand,
     })
@@ -102,12 +106,13 @@ fn spawn_ipc_server(
     observable: Arc<ObservableState>,
     pairing: Arc<pairing::PairingManager>,
     event_monitor: Arc<EventMonitor>,
-    inputs: &InputServices,
-    shutdown: crate::shutdown::ShutdownRequestSender,
+    inputs: (&InputServices, crate::shutdown::ShutdownRequestSender),
+    backlight_overlay: BacklightOverlayManager,
 ) -> (
     server::RingHapticPlayer,
     tokio::sync::mpsc::UnboundedReceiver<openlogi_ipc::ClientKind>,
 ) {
+    let (inputs, shutdown) = inputs;
     let (server, demand) = AgentServer::new(
         orchestrator,
         shared.clone(),
@@ -120,6 +125,7 @@ fn spawn_ipc_server(
             Arc::clone(&inputs.g604),
             shutdown,
         ),
+        backlight_overlay,
     );
     let ring_haptics = server.ring_haptics.clone();
     tokio::spawn(server::run(server));
@@ -131,7 +137,7 @@ fn spawn_ipc_server(
 pub(crate) struct InputServices {
     pub(crate) g604: Arc<openlogi_agent_core::g604::G604Service>,
     pub(crate) ring: Arc<ActionRingManager>,
-    pub(crate) triggers: tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+    pub(crate) triggers: tokio::sync::mpsc::UnboundedReceiver<ActionRequest>,
     pub(crate) dispatcher: ActionDispatcher,
     action_runtime: ActionRuntime,
     pub(crate) scroll_input: ScrollInputHandle,
@@ -142,14 +148,18 @@ impl InputServices {
     fn start(shared: &SharedHandles, observable: Arc<ObservableState>) -> Option<Self> {
         let ring = Arc::new(ActionRingManager::default());
         let (sender, triggers) = tokio::sync::mpsc::unbounded_channel();
-        let action_runtime =
-            match ActionRuntime::new(shared.dpi_cycle.clone(), shared.device_access(), sender) {
-                Ok(runtime) => runtime,
-                Err(e) => {
-                    warn!(error = %e, "could not start button lifecycle worker — agent exiting");
-                    return None;
-                }
-            };
+        let action_runtime = match ActionRuntime::new(
+            shared.dpi_cycle.clone(),
+            shared.pointer_speeds(),
+            shared.device_access(),
+            sender,
+        ) {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                warn!(error = %e, "could not start button lifecycle worker — agent exiting");
+                return None;
+            }
+        };
         let scroll_runtime = match ScrollRuntime::spawn(Arc::clone(&shared.scroll_preferences)) {
             Ok(runtime) => runtime,
             Err(e) => {
@@ -199,18 +209,20 @@ pub(crate) struct HidppWatcherHandles {
     gesture: WatcherHandle,
     host_switch: WatcherHandle,
     keyboard: WatcherHandle,
+    key_display: WatcherHandle,
 }
 
 impl HidppWatcherHandles {
     /// Stop all managers concurrently and confirm firmware teardown. The
     /// lifecycle retains this future and owns the terminal-exit deadline.
     pub(crate) async fn stop_and_wait(self) -> bool {
-        let (gesture, host_switch, keyboard) = tokio::join!(
+        let (gesture, host_switch, keyboard, key_display) = tokio::join!(
             self.gesture.stop_and_wait("gesture"),
             self.host_switch.stop_and_wait("host-switch"),
             self.keyboard.stop_and_wait("keyboard"),
+            self.key_display.stop_and_wait("key-display"),
         );
-        [gesture, host_switch, keyboard]
+        [gesture, host_switch, keyboard, key_display]
             .into_iter()
             .all(StopOutcome::is_stopped)
     }
@@ -238,14 +250,19 @@ pub(crate) fn spawn_hidpp_watchers(
         shared.device_io.clone(),
     );
     let keyboard = watchers::keyboard::spawn(
-        &shared.keyboard_spec,
+        &shared.keyboard_specs,
         shared.keyboard_access(),
         inputs.dispatcher.clone(),
     );
+    // Keypad LCD tiles go through the keyboard session's channel, like
+    // Fn-lock: the keypad is the keyboard plane's device.
+    let key_display =
+        watchers::key_display::spawn(&shared.key_display_specs, shared.keyboard_access());
     HidppWatcherHandles {
         gesture,
         host_switch,
         keyboard,
+        key_display,
     }
 }
 
@@ -263,8 +280,12 @@ pub(crate) enum WatcherEvent {
     Pointer(openlogi_hook::PointerContext),
     /// The Accessibility grant flipped.
     Accessibility(bool),
-    /// The Input Monitoring grant flipped.
-    InputMonitoring(bool),
+    /// Where the agent stands with Input Monitoring changed.
+    InputMonitoring(watchers::input_monitoring::InputMonitoring),
+    /// macOS Secure Event Input turned on or off, or moved to another app.
+    SecureInput(openlogi_ipc::SecureInput),
+    /// A standalone light was read, or announced a change.
+    Light(watchers::light::LightEvent),
     /// A watcher's channel closed (its thread died). Emitted once; the
     /// source then leaves the merge, so a dead watcher cannot busy-wake the
     /// loop.
@@ -280,6 +301,8 @@ pub(crate) enum Watcher {
     Pointer,
     Accessibility,
     InputMonitoring,
+    SecureInput,
+    Light,
 }
 
 /// Spawn the per-source state watchers at arming, merged into one tagged
@@ -311,6 +334,12 @@ pub(crate) fn spawn_state_watchers(
         shared.channel_registry.clone(),
     );
     shared.publish_inventory_refresh(inventory.refresh.clone());
+    let (light_events, lights) = tokio::sync::mpsc::unbounded_channel();
+    // The stream owns the light watcher's handle: dropping the stream drops
+    // the handle, which stops the watcher. It only listens, so nothing on a
+    // light needs restoring when it stops.
+    let light_watcher =
+        watchers::light::spawn(shared.hardware(), &shared.watched_lights, light_events);
     let mut pointer = watchers::pointer::spawn();
     // Publish capability even when an unsupported source has no worker and
     // closes immediately. The orchestrator starts unknown, never guessing.
@@ -344,10 +373,27 @@ pub(crate) fn spawn_state_watchers(
             WatcherEvent::Accessibility,
         ),
         tagged(
-            watchers::input_monitoring::spawn(GRANT_HEARTBEAT),
+            watchers::input_monitoring::spawn(
+                GRANT_HEARTBEAT,
+                std::cfg_select! {
+                    target_os = "macos" => { crate::input_monitoring::fresh_grant }
+                    _ => { || None }
+                },
+            ),
             Watcher::InputMonitoring,
             WatcherEvent::InputMonitoring,
         ),
+        tagged(
+            watchers::secure_input::spawn(watchers::secure_input::PERIOD),
+            Watcher::SecureInput,
+            WatcherEvent::SecureInput,
+        ),
+        stream::unfold((lights, light_watcher), |(mut rx, watcher)| async move {
+            let event = rx.recv().await?;
+            Some((WatcherEvent::Light(event), (rx, watcher)))
+        })
+        .chain(stream::iter([WatcherEvent::Lost(Watcher::Light)]))
+        .boxed(),
     ]);
     (streams, inventory.refresh)
 }

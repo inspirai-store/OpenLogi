@@ -14,10 +14,13 @@ use openlogi_core::brand::{HELP_URL, RELEASES_URL, REPO_URL};
 use url::Url;
 
 use crate::state::AppState;
-use crate::ui::battery::battery_charging_no_reading;
+use crate::ui::battery::value_label;
 
 /// Keymap context installed on the main application surface.
 pub(crate) const APP_KEY_CONTEXT: &str = "OpenLogi";
+/// Key context of the small task windows (Add Device, update consent), where
+/// Escape answers the way their Cancel / Not now button does.
+pub(crate) const DIALOG_KEY_CONTEXT: &str = "OpenLogiDialog";
 
 actions!(
     openlogi,
@@ -28,6 +31,8 @@ actions!(
         BringAllToFront,
         /// Check for an application update.
         CheckForUpdates,
+        /// Dismiss a task window the way its Cancel / Not now button does.
+        Dismiss,
         /// Hide the OpenLogi window (macOS).
         Hide,
         /// Hide every other application (macOS).
@@ -83,33 +88,30 @@ pub fn install(cx: &mut App) {
     cx.on_action(|_: &OpenAddDevice, cx| crate::windows::add_device::open(cx));
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
     cx.on_action(|_: &CheckForUpdates, cx| check_for_updates(cx));
-    cx.on_action(|_: &OpenConfigFolder, cx| {
-        if let Ok(path) = openlogi_core::paths::config_dir()
-            && let Some(url) = file_url(&path)
-        {
-            cx.open_url(&url);
-        }
-    });
+    cx.on_action(|_: &OpenConfigFolder, cx| open_config_folder(cx));
     cx.on_action(|_: &OpenHelp, cx| cx.open_url(HELP_URL));
     cx.on_action(|_: &OpenLatestRelease, cx| cx.open_url(RELEASES_URL));
     cx.on_action(|_: &OpenRepository, cx| cx.open_url(REPO_URL));
 
+    // `secondary` is Cmd on macOS and Ctrl elsewhere; a bare `cmd` would be
+    // Super on Linux and Windows, which the window manager usually owns.
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-z", gpui_component::input::Undo, None),
-        KeyBinding::new("cmd-shift-z", gpui_component::input::Redo, None),
-        KeyBinding::new("cmd-x", gpui_component::input::Cut, None),
-        KeyBinding::new("cmd-c", gpui_component::input::Copy, None),
-        KeyBinding::new("cmd-v", gpui_component::input::Paste, None),
-        KeyBinding::new("cmd-a", gpui_component::input::SelectAll, None),
+        KeyBinding::new("secondary-q", Quit, None),
+        KeyBinding::new("secondary-z", gpui_component::input::Undo, None),
+        KeyBinding::new("secondary-shift-z", gpui_component::input::Redo, None),
+        KeyBinding::new("secondary-x", gpui_component::input::Cut, None),
+        KeyBinding::new("secondary-c", gpui_component::input::Copy, None),
+        KeyBinding::new("secondary-v", gpui_component::input::Paste, None),
+        KeyBinding::new("secondary-a", gpui_component::input::SelectAll, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-h", Hide, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-alt-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("secondary-m", Minimize, None),
+        KeyBinding::new("secondary-w", CloseWindow, None),
+        KeyBinding::new("secondary-,", OpenSettings, None),
         KeyBinding::new("alt-left", NavigateBack, Some(APP_KEY_CONTEXT)),
+        KeyBinding::new("escape", Dismiss, Some(DIALOG_KEY_CONTEXT)),
     ]);
 
     cx.set_menus(menus(cx));
@@ -122,13 +124,17 @@ pub fn rebuild(cx: &mut App) {
     cx.set_menus(menus(cx));
 }
 
-/// Run a manual update check and open Settings → Updates where its status is
-/// rendered. Shared by the app menu and agent tray IPC commands.
+/// Run a manual update check and show its progress: Sparkle in its own window,
+/// the built-in engine on Settings → Updates. Shared by the app menu, agent
+/// tray IPC commands and deep links.
 pub fn check_for_updates(cx: &mut App) {
-    if let Some(updater) = crate::platform::updater::shared(cx) {
+    let updater = crate::platform::updater::shared(cx);
+    if let Some(updater) = &updater {
         updater.update(cx, gpui_updater::Updater::check);
     }
-    crate::windows::settings::open_at(crate::windows::settings::SettingsPage::Updates, cx);
+    if !updater.is_some_and(|updater| updater.read(cx).is_driver_backed()) {
+        crate::windows::settings::open_at(crate::windows::settings::SettingsPage::Updates, cx);
+    }
 }
 
 fn menus(cx: &App) -> Vec<Menu> {
@@ -145,7 +151,7 @@ fn menus(cx: &App) -> Vec<Menu> {
                 #[cfg(target_os = "macos")]
                 MenuItem::separator(),
                 #[cfg(target_os = "macos")]
-                MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
+                MenuItem::os_submenu(tr!("app.services"), gpui::SystemMenuType::Services),
                 #[cfg(target_os = "macos")]
                 MenuItem::separator(),
                 #[cfg(target_os = "macos")]
@@ -244,10 +250,7 @@ fn device_menu_items(cx: &App) -> Vec<MenuItem> {
         Some(state) if !state.devices().is_empty() => {
             for record in state.devices() {
                 let title = match &record.battery {
-                    Some(battery) if battery_charging_no_reading(battery) => {
-                        format!("{} · {}", record.display_name, tr!("device.charging"))
-                    }
-                    Some(battery) => format!("{} · {}%", record.display_name, battery.percentage),
+                    Some(battery) => format!("{} · {}", record.display_name, value_label(battery)),
                     None => record.display_name.clone(),
                 };
                 items.push(MenuItem::action(title, gpui::NoAction).disabled(true));
@@ -265,4 +268,21 @@ fn device_menu_items(cx: &App) -> Vec<MenuItem> {
 
 pub(crate) fn file_url(path: &std::path::Path) -> Option<String> {
     Url::from_file_path(path).ok().map(Into::into)
+}
+
+/// Reveal the user's configuration directory in the OS file manager.
+///
+/// Every in-window button that offers this calls here directly instead of
+/// dispatching [`OpenConfigFolder`]. `App::dispatch_action` routes through
+/// the *active* window and drops the action when that window cannot be
+/// resolved — it logs "window not found" and swallows the error — which left
+/// the button on the fail-closed configuration-error screen doing nothing at
+/// all. Only the menu bar, which has no view to call from, goes through the
+/// action.
+pub(crate) fn open_config_folder(cx: &mut App) {
+    if let Ok(path) = openlogi_core::paths::config_dir()
+        && let Some(url) = file_url(&path)
+    {
+        cx.open_url(&url);
+    }
 }

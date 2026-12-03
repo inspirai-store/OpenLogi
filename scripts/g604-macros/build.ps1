@@ -28,12 +28,12 @@ try {
         if (!(Get-Command $WixPath -ErrorAction SilentlyContinue) -or !(Get-Command $MinisignPath -ErrorAction SilentlyContinue)) { throw 'Install WiX 6.0.2 and minisign, or pass their executable paths.' }
     }
 
-    & cargo +1.98.0 build --release --locked -p openlogi-agent -p openlogi-desktop -p openlogi-overlay --bin openlogi-agent --bin openlogi-desktop --bin openlogi-overlay
+    & cargo +stable build --release --locked -p openlogi-agent -p openlogi-desktop -p openlogi-overlay --bin openlogi-agent --bin openlogi-desktop --bin openlogi-overlay
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
-    & cargo +1.98.0 build --release --locked -p openlogi-agent --example g604_recovery
+    & cargo +stable build --release --locked -p openlogi-agent --example g604_recovery
     if ($LASTEXITCODE -ne 0) { throw 'Recovery utility build failed.' }
     if ($Installer) {
-        & cargo +1.98.0 build --release --locked -p openlogi --bin openlogi
+        & cargo +stable build --release --locked -p openlogi --bin openlogi
         if ($LASTEXITCODE -ne 0) { throw 'CLI build failed.' }
     }
 
@@ -67,7 +67,7 @@ try {
         config_schema = [int]$taskSchema
         build = 'release'
         target = 'x86_64-pc-windows-msvc'
-        rust = '1.98.0'
+        rust = ((& rustc +stable --version) -split ' ')[1]
         repository = 'https://github.com/inspirai-store/OpenLogi'
         source_commit = $taskCommit
         branch = $taskBranch
@@ -87,7 +87,7 @@ try {
         $taskTag = 'g604-' + $taskVersion
         $taskMsi = Join-Path $OutputDirectory ("OpenLogi-$taskTag-windows-x86_64.msi")
         if (Test-Path -LiteralPath $taskMsi) { throw "Installer already exists: $taskMsi" }
-        & $WixPath build (Join-Path $taskRoot 'packaging\windows\OpenLogi.wxs') -ext WixToolset.UI.wixext -arch x64 `
+        & $WixPath build (Join-Path $taskRoot 'packaging\windows\OpenLogi.wxs') -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -arch x64 `
             -d "Version=$taskVersion" -d "ExeFile=$taskRoot\target\release\openlogi-desktop.exe" `
             -d "AgentExeFile=$taskRoot\target\release\openlogi-agent.exe" -d "OverlayExeFile=$taskRoot\target\release\openlogi-overlay.exe" `
             -d "CliExeFile=$taskRoot\target\release\openlogi.exe" -d "RecoveryExeFile=$taskRoot\target\release\examples\g604_recovery.exe" -o $taskMsi
@@ -101,7 +101,7 @@ try {
         @($taskMsi, $taskZip) | ForEach-Object {
             (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [System.IO.Path]::GetFileName($_)
         } | Set-Content -LiteralPath (Join-Path $OutputDirectory 'SHA256SUMS') -Encoding ASCII
-        & cargo +1.98.0 run --locked -p xtask -- release latest-json --dist $OutputDirectory --output (Join-Path $OutputDirectory 'latest.json') `
+        & cargo +stable run --locked -p xtask -- release latest-json --dist $OutputDirectory --output (Join-Path $OutputDirectory 'latest.json') `
             --tag $taskTag --version $taskVersion --github-repository inspirai-store/OpenLogi --windows-only
         if ($LASTEXITCODE -ne 0) { throw 'Update manifest failed.' }
         Write-Output "Installer: $taskMsi"

@@ -1,6 +1,82 @@
 //! Schema versions and the strictness of the current one.
 
+use std::collections::BTreeSet;
+
 use super::*;
+
+#[test]
+fn legacy_v8_macro_library_survives_upstream_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut legacy = Config {
+        schema_version: 8,
+        ..Config::default()
+    };
+    let mut definition = crate::macros::MacroDefinition::example();
+    definition.mode = crate::macros::MacroMode::Repeat(3);
+    legacy
+        .macros
+        .library
+        .insert("original-id".into(), definition);
+    legacy
+        .devices
+        .entry("unit:test".into())
+        .or_default()
+        .bindings
+        .insert(
+            ButtonId::G4,
+            Binding::Single(Action::RunMacro("original-id".into())),
+        );
+    fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+    let (loaded, mut file) = ConfigFile::load_from_path(&path).unwrap();
+    assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+    assert_eq!(loaded.macros, legacy.macros);
+    assert_eq!(
+        loaded.stored_bindings("unit:test"),
+        legacy.stored_bindings("unit:test")
+    );
+    file.save(&loaded).unwrap();
+    let reloaded = Config::load_from_path(&path).unwrap();
+    assert_eq!(reloaded.macros, legacy.macros);
+    assert_eq!(
+        reloaded.stored_bindings("unit:test"),
+        legacy.stored_bindings("unit:test")
+    );
+}
+
+#[test]
+fn deleting_macro_clears_wheel_hold_and_gshift_without_changing_other_actions() {
+    use crate::binding::WheelHoldBinding;
+    let mut config = Config::default();
+    config
+        .macros
+        .library
+        .insert("test".into(), crate::macros::MacroDefinition::example());
+    let device = config.devices.entry("unit:test".into()).or_default();
+    device.bindings.insert(
+        ButtonId::Back,
+        Binding::WheelHold(WheelHoldBinding::horizontal_scroll(Action::RunMacro(
+            "test".into(),
+        ))),
+    );
+    device
+        .gshift_bindings
+        .insert(ButtonId::G4, Action::RunMacro("test".into()));
+    device.gshift_bindings.insert(ButtonId::G5, Action::Copy);
+    config.delete_macro("test");
+    assert_eq!(
+        config.devices["unit:test"].gshift_bindings[&ButtonId::G4],
+        Action::None
+    );
+    assert_eq!(
+        config.devices["unit:test"].gshift_bindings[&ButtonId::G5],
+        Action::Copy
+    );
+    assert_eq!(
+        config.stored_bindings("unit:test")[&ButtonId::Back],
+        Binding::WheelHold(WheelHoldBinding::horizontal_scroll(Action::None),)
+    );
+}
 
 #[test]
 fn deleting_macro_preserves_unrelated_long_press_action() {
@@ -44,7 +120,7 @@ DpiToggle = { short = "ShowDesktop", long = "MissionControl" }
     )
     .unwrap();
     let migrated = Config::load_from_path(&path).unwrap();
-    assert_eq!(migrated.schema_version, 8);
+    assert_eq!(migrated.schema_version, SCHEMA_VERSION);
     assert!(migrated.macros.library.is_empty());
     assert_eq!(
         migrated.stored_bindings("unit:test").get(&ButtonId::Back),
@@ -92,10 +168,12 @@ fn rejects_newer_schema_version_but_accepts_v1() {
     // load (older ones migrate through the shim).
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
-    fs::write(&path, "schema_version = 99\n").expect("write");
+    let future = SCHEMA_VERSION + 1;
+    fs::write(&path, format!("schema_version = {future}\n")).expect("write");
+    let error = Config::load_from_path(&path).expect_err("next schema should fail");
     assert_matches!(
-        Config::load_from_path(&path).expect_err("v99 should fail"),
-        ConfigError::UnsupportedSchemaVersion { found: 99, .. }
+        error,
+        ConfigError::UnsupportedSchemaVersion { found, .. } if found == future
     );
 
     fs::write(&path, "schema_version = 1\n").expect("write");
@@ -118,6 +196,33 @@ fn future_version_is_rejected_before_incompatible_fields_are_parsed() {
         Config::load_from_path(&path).expect_err("future schema must fail by version"),
         ConfigError::UnsupportedSchemaVersion { found: 99, .. }
     );
+}
+
+#[test]
+fn v9_without_disabled_keys_loads_and_a_save_stamps_the_current_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "schema_version = 9\n[devices.keyboard]\nfn_lock = true\n",
+    )
+    .expect("write v9 config");
+
+    let (mut config, mut file) = ConfigFile::load_from_path(&path).expect("load v9 config");
+    assert_eq!(config.schema_version, SCHEMA_VERSION);
+    assert_eq!(config.disabled_keys("keyboard"), None);
+
+    let disabled_keys = BTreeSet::from([DisableKey::CapsLock, DisableKey::WindowsCommand]);
+    config.set_disabled_keys("keyboard", disabled_keys.clone());
+    file.save(&config).expect("save v10 config");
+
+    let saved = fs::read_to_string(&path).expect("read saved config");
+    assert!(
+        saved.starts_with(&format!("schema_version = {SCHEMA_VERSION}\n")),
+        "saved header: {saved}"
+    );
+    let reloaded = Config::load_from_path(&path).expect("reload v10 config");
+    assert_eq!(reloaded.disabled_keys("keyboard"), Some(&disabled_keys));
 }
 
 #[test]

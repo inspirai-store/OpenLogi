@@ -88,7 +88,21 @@ const MAX_BOLT_SLOTS: u8 = 6;
 /// table over a link that drops individual reports, which `hidpp::device`
 /// re-asks for per entry. At 6 s one lost report consumed the whole budget and
 /// the walk was abandoned mid-table, surfacing as a mouse that never appeared.
+///
+/// A due refresh of a known device bounds its re-read by
+/// [`REFRESH_WALK_BUDGET`](super::cache::REFRESH_WALK_BUDGET) instead, so that
+/// a device which answered its ping does not use up this budget (#2107).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+
+// A refresh is a ping, its bounded re-read, a battery read, and, once per
+// connection on a keyboard, a lock-key read. Each read outside the walk is one
+// request.
+const _: () = assert!(
+    super::cache::REFRESH_WALK_BUDGET.as_millis()
+        + 3 * hidpp::channel::SEND_RESPONSE_TIMEOUT.as_millis()
+        < PROBE_TIMEOUT.as_millis(),
+    "a refresh must end inside the direct probe budget"
+);
 
 /// Probe budget for receiver nodes (Bolt/Unifying/Lightspeed dongles).
 ///
@@ -203,6 +217,16 @@ pub(super) struct PassContext<'a> {
     pub(super) now: Instant,
     pub(super) subscriptions: Option<&'a EventSubscriptionHandle>,
     pub(super) timeouts: &'a ProbeTimeouts,
+}
+
+impl PassContext<'_> {
+    /// The settings revision this pass publishes for `device_index`: what the
+    /// channel's event listener counted, or `0` for a pass without one.
+    pub(super) fn settings_revision(&self, device_index: u8) -> u64 {
+        self.subscriptions.map_or(0, |subscriptions| {
+            subscriptions.settings_revision(device_index)
+        })
+    }
 }
 
 /// One node probe's verdict about its own trustworthiness. An enum on

@@ -7,6 +7,8 @@
 mod foreground;
 mod grant;
 pub(crate) mod pointer;
+pub(crate) mod probe;
+mod secure_input;
 mod sender;
 mod translate;
 mod watchdog;
@@ -30,14 +32,15 @@ use objc2_application_services::{AXIsProcessTrusted, AXIsProcessTrustedWithOptio
 use tracing::{debug, error, warn};
 
 use crate::{
-    CursorPosition, EventDisposition, EventTapInfo, ForegroundApp, HookBackend, HookError,
-    HookEvent, TapLocation,
+    CursorPosition, Delivery, EventDisposition, EventTapInfo, ForegroundApp, HookBackend,
+    HookError, HookEvent, MouseEvent, TapLocation,
 };
 pub use foreground::ForegroundApplicationObserver;
 use foreground::observe_frontmost_application;
 pub(crate) use foreground::{frontmost_safari_pid, watch_frontmost_application_activations};
 use grant::{ProbeCue, can_filter_events};
-use translate::{translate, translate_key};
+pub(crate) use secure_input::{secure_input_app, secure_input_enabled};
+use translate::{VERTICAL, translate, translate_key};
 use watchdog::{
     CALLBACK_POLL_INTERVAL, CallbackActivity, CallbackWatchdog, LIFECYCLE_POLL_INTERVAL,
     LifecycleDecision, LifecycleExitReason, LifecycleObservation, LifecycleWatchdog, PowerEpoch,
@@ -243,9 +246,10 @@ impl HookBackend for Backend {
             .collect()
     }
 
-    /// Read the frontmost application via `NSWorkspace`: its bundle identifier
-    /// (the profile-matching key) and its localized name (for the UI). Returns
-    /// `None` when no app is frontmost or it has no bundle identifier.
+    /// Read the frontmost application via `NSWorkspace`. Use its bundle
+    /// identifier for profile matching, or its executable path when no bundle
+    /// identifier is available. Use its localized name for the UI. Return `None`
+    /// when no app is frontmost or neither identifier is available.
     ///
     /// `NSWorkspace` is `AnyThread`, so this is sound on the watcher thread. The
     /// reads return owned `Retained` values (no leak by construction), but the
@@ -294,6 +298,52 @@ fn hooked_event_types() -> Vec<CGEventType> {
     ]
 }
 
+/// Whether this event is a mouse-wheel scroll software inversion applies to.
+///
+/// Trackpad scrolling is excluded by contract — the setting reverses one
+/// mouse, not the system direction — and so is any source the hook would not
+/// remap buttons for, so a second vendor's mouse is left alone.
+fn wheel_scroll_to_invert(event: &HookEvent) -> bool {
+    matches!(
+        event,
+        HookEvent::Mouse(MouseEvent::Scroll {
+            delta,
+            from_trackpad: false,
+            device,
+            ..
+        }) if delta.y() != 0.0 && crate::source_is_remappable(device.as_ref())
+    )
+}
+
+/// Negate the vertical scroll fields of `event`, in place.
+///
+/// Every field the reader might have used is negated, so the
+/// value that reaches the desktop is the device's own magnitude with its sign
+/// flipped. Re-synthesising the event from the normalised `delta_y` instead
+/// would have to choose a unit, and a hi-res wheel reports pixels in one field
+/// while a detented one reports lines in another — writing back the same
+/// fields sidesteps the choice entirely.
+///
+/// Order matters: writing the line field makes CoreGraphics recompute the
+/// fixed-point and point fields from it, so writing it last clobbered the
+/// negated point delta and shrank an inverted scroll by a fifth (a three-line
+/// notch's 30 px came out as 24). Every field is read before any is written,
+/// the line field goes first, and the finer two follow it — even a zero one,
+/// which the line write may have filled in.
+fn invert_scroll_event(event: &CGEvent) {
+    let lines = event.get_integer_value_field(VERTICAL.line);
+    let finer =
+        [VERTICAL.fixed, VERTICAL.point].map(|field| (field, event.get_double_value_field(field)));
+    if lines != 0 {
+        event.set_integer_value_field(VERTICAL.line, -lines);
+    }
+    for (field, value) in finer {
+        if lines != 0 || value != 0.0 {
+            event.set_double_value_field(field, -value);
+        }
+    }
+}
+
 /// Invoke the user callback under `catch_unwind`, always failing open.
 fn run_tap_callback(
     cb: &dyn Fn(HookEvent) -> EventDisposition,
@@ -309,10 +359,11 @@ fn run_tap_callback(
         } else {
             return CallbackResult::Keep;
         };
-        match cb(hook_event) {
-            EventDisposition::PassThrough => CallbackResult::Keep,
-            EventDisposition::Suppress => CallbackResult::Drop,
-        }
+        // Decided before the callback consumes the event: a Logitech wheel
+        // scroll (never a trackpad) is the only thing software inversion may
+        // touch.
+        let invert = crate::scroll_inversion() && wheel_scroll_to_invert(&hook_event);
+        dispatch(cb, hook_event, invert, event)
     }));
     if let Ok(disposition) = result {
         disposition
@@ -322,6 +373,29 @@ fn run_tap_callback(
              avoid wedging system input"
         );
         CallbackResult::Keep
+    }
+}
+
+/// Deliver `hook_event` to the callback and carry its verdict out on the
+/// native `event`, reversing the event's vertical scroll first when software
+/// inversion applies and the event is passed through (#1737).
+///
+/// Split out of [`run_tap_callback`] because `invert` hinges on the event's
+/// source attribution, which only a real Logitech device produces; taking it
+/// as an argument lets a synthetic event exercise the inversion path.
+fn dispatch(
+    cb: &dyn Fn(HookEvent) -> EventDisposition,
+    hook_event: HookEvent,
+    invert: bool,
+    event: &CGEvent,
+) -> CallbackResult {
+    let delivery = Delivery::run(hook_event, invert, cb);
+    if delivery.invert_native {
+        invert_scroll_event(event);
+    }
+    match delivery.disposition {
+        EventDisposition::PassThrough => CallbackResult::Keep,
+        EventDisposition::Suppress => CallbackResult::Drop,
     }
 }
 
@@ -343,8 +417,7 @@ fn spawn_callback_watchdog(
                 }
                 thread::sleep(CALLBACK_POLL_INTERVAL);
                 let entered = callback_activity.entered_at_ms();
-                let Some(stuck) =
-                    watchdog.evaluate(signals.now_millis(), entered, power_epoch())
+                let Some(stuck) = watchdog.evaluate(signals.now_millis(), entered, power_epoch)
                 else {
                     continue;
                 };
@@ -413,6 +486,18 @@ fn kernel_instant_us(name: &std::ffi::CStr) -> i64 {
         .saturating_add(i64::from(value.tv_usec))
 }
 
+/// What the lifecycle watchdog reads about the tap thread. Phase is read
+/// before progress: the tap thread marks progress before it publishes a
+/// phase, so a phase this read sees comes with a mark at least that fresh.
+fn observe(signals: &WatchdogSignals) -> LifecycleObservation {
+    LifecycleObservation {
+        phase: signals.phase(),
+        stop_requested: signals.stop_requested(),
+        tap_progress_at: signals.tap_progress_at(),
+        power: power_epoch(),
+    }
+}
+
 /// Independent lifecycle watchdog for paths that never enter the Rust tap
 /// callback (for example, TCC revocation wedging `CFRunLoopRunInMode` or the
 /// Accessibility query itself).
@@ -431,12 +516,7 @@ fn spawn_lifecycle_watchdog(
         .spawn(move || {
             let mut watchdog = LifecycleWatchdog::default();
             loop {
-                let observation = LifecycleObservation {
-                    phase: signals.phase(),
-                    stop_requested: signals.stop_requested(),
-                    tap_progress_at: signals.tap_progress_at(),
-                    power: power_epoch(),
-                };
+                let observation = observe(&signals);
                 match watchdog.evaluate(signals.now(), observation) {
                     LifecycleDecision::Continue => {
                         thread::park_timeout(LIFECYCLE_POLL_INTERVAL);
@@ -447,21 +527,15 @@ fn spawn_lifecycle_watchdog(
                         watched,
                         stalled,
                     } => {
-                        // The tap thread may have completed immediately after
-                        // the decision. Only a still-hazardous phase may exit.
-                        let phase = signals.phase();
-                        let still_hazardous = match reason {
-                            LifecycleExitReason::TapThreadStalled => {
-                                matches!(
-                                    phase,
-                                    TapPhase::Arming | TapPhase::Armed | TapPhase::Probing
-                                )
-                            }
-                            LifecycleExitReason::StopTimedOut => phase != TapPhase::ThreadExited,
-                        };
-                        if !still_hazardous {
+                        // The tap thread runs on while this one decides: it may
+                        // have completed, or come back from a late slice and
+                        // marked progress (#2210). Exit only for the stall the
+                        // decision was made on.
+                        let fresh = observe(&signals);
+                        if !watchdog.still_stalled(fresh) {
                             continue;
                         }
+                        let phase = fresh.phase;
                         let reason = match reason {
                             LifecycleExitReason::TapThreadStalled if phase == TapPhase::Arming => {
                                 "HID tap creation or activation stopped making progress"
@@ -479,10 +553,14 @@ fn spawn_lifecycle_watchdog(
                         // `stalled` is uptime since the stall began; `watched` is
                         // the part this thread was running to see. A wide gap
                         // between them says the process itself was frozen.
+                        // `largest_gap` is the longest this thread went between
+                        // two looks at the stall: far above the 100 ms poll, it
+                        // was not scheduled either, as under heavy CPU load.
                         error!(
                             reason,
                             stalled_ms = duration_millis(stalled),
                             watched_ms = duration_millis(watched),
+                            largest_gap_ms = duration_millis(watchdog.largest_gap()),
                             ?phase,
                             "HID CGEventTap lifecycle did not make progress before deadline — \
                              exiting agent to restore system input"
@@ -568,14 +646,7 @@ fn service_tap(
         // Enabling is idempotent while the tap is already live. Only reached
         // while the live capability probe above still succeeds.
         tap.enable();
-        // Back to servicing the tap: the short stall budget applies again, so
-        // the fresh mark must be visible before `Armed` is — the watchdog would
-        // otherwise judge a slow probe that already returned against the
-        // pre-probe mark. The break paths above deliberately leave `Probing`
-        // published: the thread is still inside CoreGraphics for the
-        // synchronous teardown.
-        signals.mark_tap_progress();
-        signals.set_phase(TapPhase::Armed);
+        signals.mark_armed();
     }
 }
 
@@ -658,8 +729,7 @@ fn thread_main(
     }
     signals.mark_tap_progress();
     tap.enable();
-    signals.mark_tap_progress();
-    signals.set_phase(TapPhase::Armed);
+    signals.mark_armed();
 
     if rl_tx.send(run_loop.clone()).is_err() {
         debug!("hook parent dropped before run loop was ready; stopping");
@@ -676,6 +746,9 @@ fn thread_main(
     // observers go away when the tap does.
     let probe = ProbeCue::arm();
     service_tap(&tap, &signals, &tap_disabled, &probe);
+    // Every exit uses the short teardown budget, including a revoked grant
+    // or exhausted re-arm budget that leaves the loop in `Probing`.
+    signals.mark_armed();
 
     // Detach the tap from the event stream synchronously before unwinding,
     // so input recovers immediately rather than whenever CF happens to
@@ -772,9 +845,13 @@ fn process_name(pid: i32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use core_graphics::event::ScrollEventUnit;
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
     use super::*;
+    use crate::ScrollDelta;
 
     #[test]
     fn tap_callback_suppresses_normally_and_passes_through_panics() {
@@ -798,5 +875,126 @@ mod tests {
             ),
             CallbackResult::Keep
         ));
+    }
+
+    /// A detented wheel notch of `lines`, as a synthetic event.
+    fn wheel_notch(lines: i32) -> CGEvent {
+        let source = CGEventSource::new(CGEventSourceStateID::Private)
+            .expect("CGEventSourceCreate must succeed");
+        CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 1, lines, 0, 0)
+            .expect("CGEventCreateScrollWheelEvent must succeed")
+    }
+
+    /// Every vertical field [`invert_scroll_event`] negates.
+    fn vertical_fields(event: &CGEvent) -> (i64, f64, f64) {
+        (
+            event.get_integer_value_field(VERTICAL.line),
+            event.get_double_value_field(VERTICAL.point),
+            event.get_double_value_field(VERTICAL.fixed),
+        )
+    }
+
+    /// Whether every vertical field of a [`wheel_notch`] now points down. The
+    /// notch starts positive in all of them, so this holds after exactly one
+    /// reversal: none leaves it positive, and a second would restore it.
+    fn reversed_once(event: &CGEvent) -> bool {
+        let (line, point, fixed) = vertical_fields(event);
+        line < 0 && point < 0.0 && fixed < 0.0
+    }
+
+    /// Run a wheel notch through [`dispatch`] with a callback that answers
+    /// `disposition`, returning the delta the callback saw, the tap's verdict
+    /// and the native event as it would leave the tap.
+    fn dispatch_notch(
+        invert: bool,
+        disposition: EventDisposition,
+    ) -> (Option<ScrollDelta>, CallbackResult, CGEvent) {
+        let event = wheel_notch(3);
+        let hook_event = HookEvent::Mouse(
+            translate(CGEventType::ScrollWheel, &event).expect("a wheel notch translates"),
+        );
+        let seen = Cell::new(None);
+        let result = dispatch(
+            &|hook_event| {
+                if let HookEvent::Mouse(MouseEvent::Scroll { delta, .. }) = hook_event {
+                    seen.set(Some(delta));
+                }
+                disposition
+            },
+            hook_event,
+            invert,
+            &event,
+        );
+        (seen.get(), result, event)
+    }
+
+    /// The delta [`translate`] reads from an untouched wheel notch.
+    fn notch_delta() -> ScrollDelta {
+        match translate(CGEventType::ScrollWheel, &wheel_notch(3)) {
+            Some(MouseEvent::Scroll { delta, .. }) => delta,
+            other => panic!("a wheel notch translates to a scroll, got {other:?}"),
+        }
+    }
+
+    /// With inversion on, the callback sees the reversed delta whatever it
+    /// decides, so an impulse the agent suppresses and replays is reversed
+    /// too (#1737), and a forwarded event leaves the tap reversed exactly once.
+    #[test]
+    fn inverted_wheel_reaches_the_callback_reversed_and_the_desktop_reversed_once() {
+        let delta = notch_delta();
+        let untouched = vertical_fields(&wheel_notch(3));
+        assert!(
+            untouched.0 > 0 && untouched.1 > 0.0 && untouched.2 > 0.0,
+            "the notch carries every vertical field: {untouched:?}"
+        );
+
+        let (seen, result, event) = dispatch_notch(true, EventDisposition::PassThrough);
+        assert_eq!(seen, Some(delta.negate_y()));
+        assert!(matches!(result, CallbackResult::Keep));
+        assert!(
+            reversed_once(&event),
+            "forwarded {:?}, untouched {untouched:?}",
+            vertical_fields(&event)
+        );
+
+        let (seen, result, event) = dispatch_notch(true, EventDisposition::Suppress);
+        assert_eq!(seen, Some(delta.negate_y()));
+        assert!(matches!(result, CallbackResult::Drop));
+        assert_eq!(vertical_fields(&event), untouched);
+    }
+
+    /// With inversion off, neither the callback nor the desktop sees a change.
+    #[test]
+    fn wheel_is_left_alone_when_inversion_is_off() {
+        let delta = notch_delta();
+        let untouched = vertical_fields(&wheel_notch(3));
+        for disposition in [EventDisposition::PassThrough, EventDisposition::Suppress] {
+            let (seen, _, event) = dispatch_notch(false, disposition);
+            assert_eq!(seen, Some(delta));
+            assert_eq!(vertical_fields(&event), untouched);
+        }
+    }
+
+    /// Every vertical field comes out negated with its magnitude intact: a
+    /// line notch, and pixel scrolls with and without a whole line in them.
+    #[test]
+    fn invert_scroll_event_keeps_every_magnitude() {
+        for (unit, amount) in [
+            (ScrollEventUnit::LINE, 3),
+            (ScrollEventUnit::PIXEL, 40),
+            (ScrollEventUnit::PIXEL, 5),
+        ] {
+            let source = CGEventSource::new(CGEventSourceStateID::Private)
+                .expect("CGEventSourceCreate must succeed");
+            let event = CGEvent::new_scroll_event(source, unit, 1, amount, 0, 0)
+                .expect("CGEventCreateScrollWheelEvent must succeed");
+            let (line, point, fixed) = vertical_fields(&event);
+            invert_scroll_event(&event);
+            assert_eq!(
+                vertical_fields(&event),
+                (-line, -point, -fixed),
+                "unit {unit}, amount {amount}"
+            );
+        }
     }
 }

@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - name: Install pinned packaging tools
         shell: pwsh
@@ -26,6 +26,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'WiX installation failed.' }
           & "$env:RUNNER_TEMP\tools\wix.exe" extension add --global WixToolset.UI.wixext/6.0.2
           if ($LASTEXITCODE -ne 0) { throw 'WiX UI extension installation failed.' }
+          & "$env:RUNNER_TEMP\tools\wix.exe" extension add --global WixToolset.Util.wixext/6.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'WiX Util extension installation failed.' }
           Invoke-WebRequest https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip -OutFile "$env:RUNNER_TEMP\minisign.zip"
           if ((Get-FileHash "$env:RUNNER_TEMP\minisign.zip").Hash.ToLowerInvariant() -ne '37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479') { throw 'Minisign checksum mismatch.' }
           Expand-Archive "$env:RUNNER_TEMP\minisign.zip" "$env:RUNNER_TEMP\tools"
