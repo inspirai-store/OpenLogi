@@ -9,6 +9,57 @@ use openlogi_core::device::{
 use openlogi_core::hid::{DeviceRoute, ReceiverBrand};
 
 #[gpui::test]
+fn returning_from_a_saved_macro_releases_the_shell_before_navigation(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext as _;
+    use gpui_component::Root;
+
+    use super::{AppView, Route};
+    use crate::services::assets::AssetResolver;
+    use crate::state::{AppState, Sources};
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::theme::register_builtin_themes(cx);
+        let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let resolver = AssetResolver::new();
+        let mut config = openlogi_core::config::Config::ephemeral();
+        config.macros.library.insert(
+            "saved".into(),
+            openlogi_core::macros::MacroDefinition::example(),
+        );
+        let state = cx.new(|_| AppState::new(Sources::in_memory(config, &resolver, commands)));
+        AppState::set_global(state, cx);
+    });
+    let mut shell = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| AppView::new(window, cx));
+        shell = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let shell = shell.unwrap();
+    visual.update(|window, cx| {
+        shell.update(cx, |view, cx| {
+            view.active_tab = DetailTab::Macros;
+            view.route = Route::Device {
+                record_key: "saved-device".into(),
+            };
+            view.macro_panel.update(cx, |panel, cx| {
+                panel.set_visible(true, cx);
+                assert!(!panel.has_unsaved_draft());
+            });
+            view.request_home(window, cx);
+        });
+    });
+    visual.run_until_parked();
+    shell.read_with(visual, |view, cx| {
+        assert_eq!(view.route, Route::Home);
+        assert!(!view.macro_panel.read(cx).has_unsaved_draft());
+    });
+}
+
+#[gpui::test]
 fn config_error_folder_button_opens_from_the_active_window(cx: &mut gpui::TestAppContext) {
     use gpui::{AppContext as _, Modifiers};
     use gpui_component::Root;

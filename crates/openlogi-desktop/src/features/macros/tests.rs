@@ -68,6 +68,25 @@ fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+#[gpui::test]
+fn switching_saved_macros_waits_until_the_current_panel_update_finishes(cx: &mut TestAppContext) {
+    let (panel, mut cx) = mount(cx);
+    let mut destination = MacroDefinition::example();
+    destination.name = "Another macro".into();
+    cx.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.load(Some("first".into()), MacroDefinition::example(), window, cx);
+            panel.navigate(Some("second".into()), destination.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(panel.selected.as_deref(), Some("second"));
+        assert_eq!(panel.editor.definition, destination);
+        assert!(!panel.dirty());
+    });
+}
+
 fn assert_workspace_bounds(cx: &mut VisualTestContext) {
     let viewport = cx.update(|window, _| window.viewport_size());
     let workspace = cx

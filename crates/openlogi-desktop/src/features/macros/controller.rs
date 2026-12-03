@@ -396,7 +396,9 @@ impl MacroPanel {
             return;
         }
         if !self.dirty() {
-            next(window, cx);
+            // The caller may still be updating the shell or this panel.
+            // Release both entity borrows before the destination updates them.
+            window.defer(cx, next);
             return;
         }
         let next: Navigation = Rc::new(next);

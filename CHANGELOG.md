@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Merge upstream v0.9.0, including explicit Bolt/Unifying receiver selection and pairing authentication UI fixes.
 - Preserve the three-pane macro editor, G604 Bluetooth triggers, recording, shared input ownership, signed GitHub update source, and per-user MSI upgrade identity.
 - Migrate legacy macro configuration v8 to schema v12 without changing macro IDs, events or bindings; ship matching fork IPC v10045 components.
+- Defer clean macro navigation until the current UI update finishes, preventing crashes when returning to devices or switching saved macros.
 
 
 ## [0.9.0] - 2026-11-03
