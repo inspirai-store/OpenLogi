@@ -38,6 +38,9 @@ pub(crate) struct Core {
     pub(crate) inputs: InputServices,
     pub(crate) backlight_overlay: BacklightOverlayManager,
     pub(crate) ring_haptics: server::RingHapticPlayer,
+    /// The IPC server, whose device settings the menu-bar item changes too.
+    #[cfg(target_os = "macos")]
+    pub(crate) server: AgentServer,
     /// Client declarations forwarded by the IPC server — the dormancy gate's
     /// demand channel. It buffers, so a declaration that lands before the
     /// gate listens is not lost.
@@ -69,9 +72,9 @@ pub(crate) async fn bootstrap(
     let backlight_overlay = BacklightOverlayManager::default();
 
     // Shared between the hook callback (which mirrors events into it) and
-    // the IPC server (which the GUI polls); the janitor turns it back off.
+    // the IPC server (which the GUI polls); the GUI's first poll starts the
+    // janitor that turns it back off.
     let event_monitor = Arc::new(EventMonitor::default());
-    tokio::spawn(Arc::clone(&event_monitor).run_idle_janitor());
 
     // Pairing runs in the agent (it owns device I/O); the GUI drives it over IPC.
     let pairing = Arc::new(pairing::PairingManager::new(
@@ -79,7 +82,7 @@ pub(crate) async fn bootstrap(
         Arc::clone(&observable),
     ));
 
-    let (ring_haptics, demand) = spawn_ipc_server(
+    let (server, demand) = spawn_ipc_server(
         Arc::clone(&orchestrator),
         &shared,
         Arc::clone(&observable),
@@ -95,7 +98,9 @@ pub(crate) async fn bootstrap(
         event_monitor,
         inputs,
         backlight_overlay,
-        ring_haptics,
+        ring_haptics: server.ring_haptics.clone(),
+        #[cfg(target_os = "macos")]
+        server,
         demand,
     })
 }
@@ -109,7 +114,7 @@ fn spawn_ipc_server(
     inputs: (&InputServices, crate::shutdown::ShutdownRequestSender),
     backlight_overlay: BacklightOverlayManager,
 ) -> (
-    server::RingHapticPlayer,
+    AgentServer,
     tokio::sync::mpsc::UnboundedReceiver<openlogi_ipc::ClientKind>,
 ) {
     let (inputs, shutdown) = inputs;
@@ -127,9 +132,8 @@ fn spawn_ipc_server(
         ),
         backlight_overlay,
     );
-    let ring_haptics = server.ring_haptics.clone();
-    tokio::spawn(server::run(server));
-    (ring_haptics, demand)
+    tokio::spawn(server::run(server.clone()));
+    (server, demand)
 }
 
 /// The input-action runtimes — pure in-process workers that touch no device
@@ -244,6 +248,7 @@ pub(crate) fn spawn_hidpp_watchers(
     );
     let host_switch = watchers::host_switch::spawn(
         &shared.host_switch_links,
+        &shared.linked_host_switch,
         shared.channel_pool.clone(),
         shared.receiver_access.clone(),
         shared.channel_registry.clone(),

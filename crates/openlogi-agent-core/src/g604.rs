@@ -176,8 +176,7 @@ impl G604Service {
             let events = state
                 .capture
                 .as_ref()
-                .map(|(_, rx)| rx.try_iter().collect::<Vec<_>>())
-                .unwrap_or_default();
+                .map_or_default(|(_, rx)| rx.try_iter().collect::<Vec<_>>());
             for key in events {
                 if !key.pressed {
                     continue;

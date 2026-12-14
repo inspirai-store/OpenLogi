@@ -7,7 +7,7 @@ use gpui::{
     App, AppContext as _, Context, IntoElement, ParentElement, Render, SharedString, Styled,
     Window, div,
 };
-use gpui_component::{
+use gpui_kit::component::{
     Disableable as _, WindowExt as _, button::ButtonVariants as _, collapsible::Collapsible,
     h_flex, v_flex,
 };

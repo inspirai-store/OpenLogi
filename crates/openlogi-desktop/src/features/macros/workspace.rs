@@ -8,7 +8,7 @@ use gpui::{
     Context, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     Styled as _, Window, canvas, div, prelude::FluentBuilder as _,
 };
-use gpui_component::{
+use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::ButtonVariants as _,
     h_flex,
@@ -140,7 +140,7 @@ impl MacroPanel {
         let panel = cx.entity();
         control_button("macro-add")
             .label(tr!("common.add"))
-            .icon(gpui_component::IconName::ChevronDown)
+            .icon(gpui_kit::component::IconName::ChevronDown)
             .disabled(self.locked())
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
@@ -244,8 +244,7 @@ impl MacroPanel {
     fn compact_library(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let panel = cx.entity();
         let library = crate::state::AppState::try_read(cx)
-            .map(|s| s.macro_config().library.clone())
-            .unwrap_or_default();
+            .map_or_default(|s| s.macro_config().library.clone());
         h_flex()
             .px_3()
             .py_2()
@@ -255,7 +254,7 @@ impl MacroPanel {
             .child(
                 control_button("compact-library")
                     .label(tr!("macros_ui.library"))
-                    .icon(gpui_component::IconName::ChevronDown)
+                    .icon(gpui_kit::component::IconName::ChevronDown)
                     .disabled(self.locked())
                     .dropdown_menu(move |menu, _, _| {
                         let mut menu = menu;

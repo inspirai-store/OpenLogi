@@ -13,7 +13,7 @@ use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
     prelude::FluentBuilder as _,
 };
-use gpui_component::{
+use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::ButtonVariants as _,
     h_flex,
@@ -103,7 +103,7 @@ impl MacroPanel {
             .child(
                 control_button("mode-picker")
                     .label(super::library::mode_label(mode))
-                    .icon(gpui_component::IconName::ChevronDown)
+                    .icon(gpui_kit::component::IconName::ChevronDown)
                     .disabled(self.locked())
                     .dropdown_menu(move |menu, _, _| {
                         let mut menu = menu;

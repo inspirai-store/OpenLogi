@@ -1,12 +1,12 @@
 use crate::ui::theme::FocusRingStyle as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    MouseButton, NavigationDirection, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, rgb,
+    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, MouseButton, NavigationDirection, ParentElement, Render, Styled, Subscription,
+    Window, div, prelude::FluentBuilder as _, rgb,
 };
-use gpui_base::Button as BaseButton;
-use gpui_component::{
-    Icon, IconName, Root, TitleBar, WindowExt as _,
+use gpui_kit::base::Button as BaseButton;
+use gpui_kit::component::{
+    Icon, IconName, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     v_flex,
 };
@@ -15,10 +15,10 @@ use openlogi_core::device::DeviceKind;
 use openlogi_ipc::InventoryHealth;
 use tracing::info;
 
-use self::menu::{APP_KEY_CONTEXT, CloseWindow, Minimize, NavigateBack, Zoom};
+use self::menu::{APP_KEY_CONTEXT, NavigateBack};
 use crate::features::action_ring::ActionRingPanel;
 use crate::features::audio::AudioPanel;
-use crate::features::camera::controls::CameraControlsPanel;
+use crate::features::camera::controls::{CameraControlsPanel, CameraPanelPart};
 use crate::features::camera::preview::CameraPreview;
 use crate::features::keyboard::disable_keys::DisableKeysPanel;
 use crate::features::keyboard::function_row::FunctionRowView;
@@ -30,7 +30,8 @@ use crate::features::pointer::momentum::{MomentumPanel, MomentumScope};
 use crate::features::pointer::smartshift::SmartShiftPanel;
 use crate::features::profiles::{AppCatalogPicker, ProfileIconCache};
 use crate::services::assets::user_cache_root;
-use crate::state::{AgentLink, AppState, DeviceRecord, StateEvent, StateEvents};
+use crate::state::{AgentLink, AppState, DeviceRecord, RemovalOrigin, StateEvent, StateEvents};
+use crate::ui::caption;
 use crate::ui::theme::{self, ContentWidth, Typography as _};
 
 pub(crate) mod deeplink;
@@ -208,6 +209,23 @@ impl DetailTab {
             .unwrap_or(Self::Device)
     }
 
+    /// Whether this tab, on `state`'s selected device, edits per-application
+    /// profiles.
+    fn edits_app_profiles(self, state: &AppState) -> bool {
+        match self {
+            Self::Buttons | Self::Macros | Self::ActionsRing => true,
+            // A keypad's keys all bind per app profile; a keyboard's F-row
+            // binds globally, and a profile selector there would mislead.
+            Self::Keys => state.current_keypad().is_some(),
+            Self::Pointer
+            | Self::Lighting
+            | Self::Camera
+            | Self::Light
+            | Self::Audio
+            | Self::Device => false,
+        }
+    }
+
     fn label(self) -> gpui::SharedString {
         match self {
             Self::Buttons => tr!("device.buttons"),
@@ -238,6 +256,8 @@ pub struct AppView {
     lighting_panel: Entity<LightingPanel>,
     camera_preview: Entity<CameraPreview>,
     camera_controls: Entity<CameraControlsPanel>,
+    camera_presets: Entity<CameraPanelPart>,
+    camera_lens: Entity<CameraPanelPart>,
     light_panel: Entity<LightPanel>,
     audio_panel: Entity<AudioPanel>,
     profile_icons: ProfileIconCache,
@@ -272,10 +292,16 @@ fn explain_refused_removals(
         window,
         |_, _, event: &StateEvent, window, cx| match event {
             StateEvent::DeviceRemovalFailed { name, failure } => {
-                home::open_removal_failed(window, cx, name, failure);
+                crate::windows::unpair_failed::open_removal_failed(window, cx, name, failure);
             }
-            StateEvent::StalePairingRemovalFailed { name, failure } => {
-                home::open_stale_pairing_removal_failed(window, cx, name, failure);
+            StateEvent::StalePairingRemovalFailed {
+                name,
+                failure,
+                origin: RemovalOrigin::MainWindow,
+            } => {
+                crate::windows::unpair_failed::open_stale_pairing_removal_failed(
+                    window, cx, name, failure,
+                );
             }
             _ => {}
         },
@@ -322,9 +348,11 @@ impl AppView {
         let dpi_panel = cx.new(DpiPanel::new);
         let smartshift_panel = cx.new(SmartShiftPanel::new);
         let momentum_panel = cx.new(|cx| MomentumPanel::new(MomentumScope::SelectedDevice, cx));
-        let lighting_panel = cx.new(LightingPanel::new);
+        let lighting_panel = cx.new(|cx| LightingPanel::new(window, cx));
         let camera_preview = cx.new(CameraPreview::new);
         let camera_controls = cx.new(CameraControlsPanel::new);
+        let camera_presets = cx.new(|cx| CameraPanelPart::presets(camera_controls.clone(), cx));
+        let camera_lens = cx.new(|cx| CameraPanelPart::lens(camera_controls.clone(), cx));
         let light_panel = cx.new(LightPanel::new);
         let audio_panel = cx.new(AudioPanel::new);
         let profile_icons = ProfileIconCache::default();
@@ -350,6 +378,8 @@ impl AppView {
             lighting_panel,
             camera_preview,
             camera_controls,
+            camera_presets,
+            camera_lens,
             light_panel,
             audio_panel,
             profile_icons,
@@ -364,6 +394,29 @@ impl AppView {
         }
     }
 
+    fn allow_close_macro_panel(
+        panel: &Entity<crate::features::macros::MacroPanel>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if window.has_active_dialog(cx) {
+            return false;
+        }
+        panel.update(cx, |panel, cx| {
+            if !panel.has_unsaved_draft() {
+                return true;
+            }
+            panel.request_leave(window, cx, |window, _| window.remove_window());
+            false
+        })
+    }
+
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::allow_close_macro_panel(&self.macro_panel, window, cx) {
+            window.remove_window();
+        }
+    }
+
     fn guard_macro_close(
         panel: &Entity<crate::features::macros::MacroPanel>,
         window: &mut Window,
@@ -374,16 +427,7 @@ impl AppView {
             let Some(panel) = closing_panel.upgrade() else {
                 return true;
             };
-            if window.has_active_dialog(cx) {
-                return false;
-            }
-            panel.update(cx, |panel, cx| {
-                if !panel.has_unsaved_draft() {
-                    return true;
-                }
-                panel.request_leave(window, cx, |window, _| window.remove_window());
-                false
-            })
+            Self::allow_close_macro_panel(&panel, window, cx)
         });
     }
 
@@ -411,7 +455,10 @@ impl AppView {
                     || (!on_home
                         && matches!(
                             self.active_tab,
-                            DetailTab::Buttons | DetailTab::ActionsRing | DetailTab::Device
+                            DetailTab::Buttons
+                                | DetailTab::Macros
+                                | DetailTab::ActionsRing
+                                | DetailTab::Device
                         )
                         && is_current(key))
             }
@@ -569,7 +616,7 @@ impl AppView {
                     .primary()
                     .icon(IconName::Settings)
                     .label(tr!("permissions.open_system_settings_to_grant_access"))
-                    .on_click(|_, _, cx| request_accessibility(cx)),
+                    .on_click(request_accessibility),
             )
             .child(
                 div()
@@ -594,16 +641,25 @@ impl AppView {
     }
 }
 
-fn request_accessibility(cx: &mut App) {
-    use openlogi_permissions::{self as permissions, Permission};
+fn request_accessibility(origin: &ClickEvent, window: &mut Window, cx: &mut App) {
     // Ask the *agent* to fire the prompt (it owns the hook, so the system dialog
     // must name and authorize openlogi-agent — prompting in the GUI would grant
     // the wrong binary), then open the System Settings pane so the user can flip
-    // the switch. Shared by the gate button, the footer, and the Settings window.
+    // the switch, or drag the agent in when its row is missing. Shared by the
+    // gate button, the footer, and the Settings window.
     if let Some(state) = AppState::try_global(cx) {
         state.read(cx).request_accessibility_prompt();
     }
-    permissions::open_pane(Permission::Accessibility);
+    #[cfg(target_os = "macos")]
+    crate::platform::permission_guide::open(
+        openlogi_permissions::Permission::Accessibility,
+        origin,
+        window,
+        cx,
+    );
+    // No other platform has a pane to open.
+    #[cfg(not(target_os = "macos"))]
+    let _ = (origin, window);
 }
 
 /// Client-side main-window titlebar: window controls (minimize / maximize /
@@ -629,15 +685,16 @@ fn app_title_bar(cx: &App) -> impl IntoElement {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = self.render_content(window, cx);
-        // Root owns overlay state but the application must mount its layers.
-        // Keep them present across connecting, permission, and error screens too.
+        // The kit's Root paints sheets and dialogs above this view. The window
+        // controls stay the last thing in the view so page layout cannot push
+        // them out of the corner.
         div()
             .relative()
             .size_full()
             .child(content)
-            .children(Root::render_sheet_layer(window, cx))
-            .children(Root::render_dialog_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
+            .when(crate::windows::CAPTION_IN_HEADER, |this| {
+                this.child(caption::window_controls(window, theme::palette(cx)))
+            })
     }
 }
 
@@ -650,9 +707,6 @@ impl AppView {
         theme::apply_ui_scale(window, cx);
         let pal = theme::palette(cx);
 
-        // Every frame — including the pre-connection and error frames — hangs
-        // off this root, so the window actions (⌘W / ⌘M / zoom) work from the
-        // first frame on, not only once the full UI is up.
         let root = v_flex()
             .size_full()
             .bg(pal.page)
@@ -660,16 +714,6 @@ impl AppView {
             .tab_group()
             .track_focus(&self.focus_handle)
             .key_context(APP_KEY_CONTEXT)
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                if window.has_active_dialog(cx) { return; }
-                this.macro_panel.update(cx, |panel, cx| {
-                    if panel.has_unsaved_draft() {
-                        panel.request_leave(window, cx, |window, _| window.remove_window());
-                    } else { window.remove_window(); }
-                });
-            }))
-            .on_action(|_: &Minimize, window, _| window.minimize_window())
-            .on_action(|_: &Zoom, window, _| window.zoom_window())
             // Drawn only where the compositor left the chrome to us — as the
             // first row of every frame, including the pre-connection and error
             // frames, so it is present from the first frame on. A compositor
@@ -679,6 +723,13 @@ impl AppView {
                 this.child(app_title_bar(cx))
             });
         let root = Self::with_back_navigation(root, cx);
+        // Frames without a top bar still need a way to move the window, and a
+        // row for the window controls to sit on.
+        let bare = |root: gpui::Div, pal: theme::Palette| {
+            root.when(crate::windows::CAPTION_IN_HEADER, |this| {
+                this.child(caption::caption_row(pal))
+            })
+        };
 
         let config_issue = AppState::try_global(cx)
             .map(|state| state.read(cx))
@@ -687,7 +738,7 @@ impl AppView {
         self.config_issue_visible = config_issue.is_some();
         if let Some(issue) = config_issue {
             window.set_window_title("OpenLogi");
-            return root
+            return bare(root, pal)
                 .child(status::config_issue_body(issue, cx))
                 .into_any_element();
         }
@@ -708,18 +759,22 @@ impl AppView {
         let (status, reconnecting) = match link {
             AgentLink::Connecting => {
                 window.set_window_title("OpenLogi");
-                return root.child(status::connecting_body(cx)).into_any_element();
+                return bare(root, pal)
+                    .child(status::connecting_body(cx))
+                    .into_any_element();
             }
             AgentLink::Unreachable { retrying } => {
                 window.set_window_title("OpenLogi");
-                return root
+                return bare(root, pal)
                     .child(home::home_header(cx))
                     .child(status::unreachable_body(retrying, cx))
                     .into_any_element();
             }
             AgentLink::OutdatedGui => {
                 window.set_window_title("OpenLogi");
-                return root.child(status::outdated_gui_body(cx)).into_any_element();
+                return bare(root, pal)
+                    .child(status::outdated_gui_body(cx))
+                    .into_any_element();
             }
             AgentLink::Reconnecting(status) => (status, true),
             AgentLink::Ready(status) => (status, false),
@@ -728,7 +783,9 @@ impl AppView {
         let granted = status.accessibility_granted;
         if !granted && !self.accessibility_dismissed {
             window.set_window_title("OpenLogi");
-            return root.child(Self::accessibility_gate(cx)).into_any_element();
+            return bare(root, pal)
+                .child(Self::accessibility_gate(cx))
+                .into_any_element();
         }
 
         let has_device = AppState::try_global(cx)
@@ -797,6 +854,8 @@ impl AppView {
                         lighting_panel: &self.lighting_panel,
                         camera_preview: &self.camera_preview,
                         camera_controls: &self.camera_controls,
+                        camera_presets: &self.camera_presets,
+                        camera_lens: &self.camera_lens,
                         light_panel: &self.light_panel,
                         audio_panel: &self.audio_panel,
                     },

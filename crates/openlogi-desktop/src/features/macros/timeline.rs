@@ -2,15 +2,15 @@
 use super::{InspectorTab, MacroPanel, editor::RowKind};
 use crate::ui::{
     components::control_button,
-    theme::{self, Typography as _},
+    theme::{self, PressableStyle as _, Typography as _},
 };
 use gpui::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
     uniform_list,
 };
-use gpui_base::Button as BaseButton;
-use gpui_component::{Disableable as _, button::ButtonVariants as _, h_flex, v_flex};
+use gpui_kit::base::Button as BaseButton;
+use gpui_kit::component::{Disableable as _, button::ButtonVariants as _, h_flex, v_flex};
 use openlogi_core::macros::{MacroEvent, MacroInput};
 
 #[expect(
@@ -264,7 +264,7 @@ impl MacroPanel {
                     .border_l_2()
                     .border_color(if selected { theme::accent() } else { pal.page })
                     .when(selected, |r| r.bg(theme::accent_tint()))
-                    .hover(move |r| r.bg(pal.control_hover))
+                    .pressable_fill(selected, pal)
                     .accessibility_label(label.clone())
                     .child(
                         div()

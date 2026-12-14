@@ -26,14 +26,13 @@ fn main() {
         return;
     }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    // rc.exe treats `\` in string literals as escapes; forward slashes are
-    // accepted by every resource compiler embed-resource can drive.
-    let icon = manifest_dir
-        .join("../../packaging/windows/fork-icon.ico")
-        .display()
-        .to_string()
-        .replace('\\', "/");
-    println!("cargo:rerun-if-changed={icon}");
+    let icon_src = manifest_dir.join("../../packaging/windows/fork-icon.ico");
+    println!("cargo:rerun-if-changed={}", icon_src.display());
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    // Copy into OUT_DIR so the generated .rc holds an ASCII filename:
+    // embed-resource invokes MSVC rc.exe with `/I OUT_DIR` and without `/c 65001`,
+    // so non-ASCII checkout paths inside .rc fail to compile.
+    fs::copy(&icon_src, out.join("fork-icon.ico")).expect("copy fork-icon.ico into OUT_DIR");
 
     let (major, minor, patch) = (
         env::var("CARGO_PKG_VERSION_MAJOR").expect("CARGO_PKG_VERSION_MAJOR"),
@@ -42,7 +41,7 @@ fn main() {
     );
     let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     let rc = format!(
-        r#"1 ICON "{icon}"
+        r#"1 ICON "fork-icon.ico"
 
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
@@ -70,7 +69,6 @@ BEGIN
 END
 "#
     );
-    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let rc_path = out.join("openlogi-agent.rc");
     fs::write(&rc_path, rc).expect("write generated .rc into OUT_DIR");
     // manifest_optional: a missing resource compiler downgrades to a cargo

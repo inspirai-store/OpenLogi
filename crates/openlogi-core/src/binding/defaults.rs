@@ -86,7 +86,17 @@ pub fn default_binding(button: ButtonId) -> Action {
         // Keyboard keys stay on their native firmware function until the user
         // explicitly binds them; an unbound key is never diverted, so a
         // `None` default keeps the projection total without capturing anything.
-        ButtonId::Control(_) | ButtonId::Grid(_) | ButtonId::G4 | ButtonId::G5 => Action::None,
+        // Keypad grid keys stay on their own firmware function whatever the
+        // binding says — they report through a vendor report, not a divert —
+        // and seed the same inert default.
+        // A G-series keyboard's gaming keys run nothing until bound: the
+        // whole cluster is taken only on the user's explicit opt-in.
+        ButtonId::Control(_)
+        | ButtonId::Grid(_)
+        | ButtonId::GKey(_)
+        | ButtonId::ModeKey(_)
+        | ButtonId::G4
+        | ButtonId::G5 => Action::None,
     }
 }
 

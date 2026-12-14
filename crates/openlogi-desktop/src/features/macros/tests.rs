@@ -7,7 +7,7 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ParentElement as _, Render, Styled as _, TestAppContext,
     VisualTestContext, Window, div, point, px, size,
 };
-use gpui_component::{Root, Theme, ThemeMode, ThemeRegistry, input::InputState};
+use gpui_kit::component::{Root, Theme, ThemeMode, ThemeRegistry, input::InputState};
 use openlogi_core::macros::{MacroCommand, MacroDefinition, MacroEvent, MacroInput, MacroMode};
 
 use super::{MacroPanel, RecordingTarget};
@@ -20,19 +20,18 @@ struct WorkspaceHarness {
 }
 
 impl Render for WorkspaceHarness {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .relative()
             .debug_selector(|| "macro-test-workspace".into())
             .child(self.panel.clone())
-            .children(Root::render_dialog_layer(window, cx))
     }
 }
 
 fn mount(cx: &mut TestAppContext) -> (Entity<MacroPanel>, VisualTestContext) {
     cx.update(|cx| {
-        gpui_component::init(cx);
+        gpui_kit::init(cx);
         theme::register_builtin_themes(cx);
         let (light, dark) = {
             let themes = ThemeRegistry::global(cx).themes();
@@ -52,7 +51,7 @@ fn mount(cx: &mut TestAppContext) -> (Entity<MacroPanel>, VisualTestContext) {
         let view = cx.new(|cx| MacroPanel::new(window, cx));
         panel = Some(view.clone());
         let workspace = cx.new(|_| WorkspaceHarness { panel: view });
-        Root::new(workspace, window, cx).bordered(false)
+        Root::new(workspace, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.update(|window, _| window.activate_window());
@@ -108,7 +107,7 @@ fn edit_input(cx: &mut VisualTestContext, input: &Entity<InputState>, value: &st
     draw(cx);
 }
 
-fn activate_key(cx: &mut VisualTestContext, key: &str) {
+fn activate_key(cx: &mut VisualTestContext, key: &'static str) {
     let keystroke = Keystroke::parse(key).unwrap();
     cx.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
@@ -680,12 +679,12 @@ fn dirty_navigation_save_failure_keeps_dialog_draft_and_pending_destination(
         })
     });
     draw(&mut cx);
-    assert!(cx.update(gpui_component::WindowExt::has_active_dialog));
+    assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog));
     assert_eq!(navigations.get(), 0);
 
     // Hit-test the settled modal, after its entrance animation has finished.
     cx.executor()
-        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+        .advance_clock(*gpui_kit::component::dialog::ANIMATION_DURATION);
     draw(&mut cx);
     let save = cx
         .debug_bounds("macro-draft-save")
@@ -694,7 +693,7 @@ fn dirty_navigation_save_failure_keeps_dialog_draft_and_pending_destination(
     cx.simulate_click(save.center(), Modifiers::default());
     draw(&mut cx);
 
-    assert!(cx.update(gpui_component::WindowExt::has_active_dialog));
+    assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog));
     assert_eq!(navigations.get(), 0, "failed Save must not leave the draft");
     panel.read_with(&cx, |panel, cx| {
         assert!(panel.save_failed, "the dialog's Save action must have run");

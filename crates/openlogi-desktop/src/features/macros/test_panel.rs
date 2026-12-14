@@ -8,7 +8,9 @@ use crate::{
     },
 };
 use gpui::{Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div};
-use gpui_component::{Disableable as _, Sizable as _, button::ButtonVariants as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, button::ButtonVariants as _, h_flex, v_flex,
+};
 use openlogi_core::macros::MacroCommand;
 
 impl MacroPanel {

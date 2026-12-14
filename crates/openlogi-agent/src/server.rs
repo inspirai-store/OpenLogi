@@ -5,8 +5,9 @@
 //! The agent owns all device I/O, so the GUI never opens a device — it routes
 //! "apply now" / "read" commands here, and polls snapshots.
 
-mod backlight;
+pub(crate) mod backlight;
 mod haptic_restore;
+mod settings;
 
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use openlogi_agent_core::observable::ObservableState;
 use openlogi_agent_core::orchestrator::{self, Orchestrator, SharedHandles};
 use openlogi_agent_core::runtime::ActionDispatcher;
 use openlogi_core::binding::ActionRingSlot;
-use openlogi_core::config::{ConfigFile, ConfigRevision, Lighting};
+use openlogi_core::config::{Config, ConfigEdit, ConfigFile, ConfigRevision, Lighting};
 use openlogi_core::device::DeviceInventory;
 use openlogi_hid::{
     BacklightChange, BacklightState, DeviceRoute, Dpi, DpiInfo, EasySwitchHosts, FnLockState,
@@ -134,6 +135,10 @@ impl AgentServer {
                 #[cfg(target_os = "macos")]
                 let show_in_menu_bar = config.app_settings.show_in_menu_bar;
                 let language = config.app_settings.language.clone();
+                // The menu reads the config on the main thread, from its own
+                // copy.
+                #[cfg(target_os = "macos")]
+                crate::tray::set_config(Arc::new(config.clone()));
                 match saved {
                     None => self.orchestrator.lock().await.reload_config(config),
                     Some(saved) => self
@@ -142,6 +147,7 @@ impl AgentServer {
                         .await
                         .reload_saved_config(config, revision, saved),
                 }
+                self.observable.set_config_revision(revision);
                 self.dispatcher.cancel_all_buttons();
                 // The GUI's launch-at-login toggle reaches us through this
                 // reload, so re-reconcile the autostart from the new config.
@@ -154,13 +160,10 @@ impl AgentServer {
                 // item now rather than at the next agent launch.
                 #[cfg(target_os = "macos")]
                 crate::tray::set_visible(show_in_menu_bar, app_icon);
-                // And the interface language: re-resolve the process locale
-                // (the Windows popup rebuilds per show and picks it up alone)
-                // and rebuild the macOS menu, whose titles were stamped at
-                // install.
+                // And the interface language: re-resolve the process locale.
+                // Both tray menus rebuild each time they open and pick it up
+                // alone.
                 openlogi_core::locale::activate(language.as_deref());
-                #[cfg(target_os = "macos")]
-                crate::tray::relocalize();
                 Ok(revision)
             }
             Err(error) => {
@@ -258,53 +261,70 @@ impl Agent for AgentServer {
             C::ImportGhub => {
                 return Ok(MacroReply {
                     imports: openlogi_agent_core::macro_import::ghub()?,
-                    config: ConfigFile::load_or_default()
-                        .map_err(|e| e.to_string())?
-                        .0
-                        .macros,
+                    config: Config::load_or_default().map_err(|e| e.to_string())?.macros,
                 });
             }
             C::Library => {}
             command => {
                 let _edit = self.macro_edits.lock().await;
-                let (mut config, mut file) =
-                    ConfigFile::load_or_default().map_err(|e| e.to_string())?;
-                match command {
-                    C::Save { id, definition } => {
-                        definition.validate().map_err(|e| e.to_string())?;
-                        if id.is_empty() || id.len() > 256 {
-                            return Err("Invalid macro ID".into());
+                let (config, revision) =
+                    tokio::task::spawn_blocking(move || -> Result<_, String> {
+                        let path =
+                            openlogi_core::paths::config_path().map_err(|e| e.to_string())?;
+                        let mut edit = ConfigEdit::load(&path).map_err(|e| e.to_string())?;
+                        match command {
+                            C::Save { id, definition } => {
+                                definition.validate().map_err(|e| e.to_string())?;
+                                if id.is_empty() || id.len() > 256 {
+                                    return Err("Invalid macro ID".into());
+                                }
+                                edit.config_mut().macros.library.insert(id, definition);
+                            }
+                            C::Delete(id) => edit.config_mut().delete_macro(&id),
+                            C::Emergency(chord) => edit.config_mut().macros.emergency_stop = chord,
+                            C::Bind {
+                                device,
+                                button,
+                                application,
+                                id,
+                            } => {
+                                let action = id.map_or(Action::None, Action::RunMacro);
+                                if let Some(application) = application {
+                                    edit.config_mut().set_per_app_binding(
+                                        &device,
+                                        &application,
+                                        button,
+                                        Some(action),
+                                    );
+                                } else {
+                                    edit.config_mut().set_binding(
+                                        &device,
+                                        button,
+                                        Binding::Single(action),
+                                    );
+                                }
+                            }
+                            _ => unreachable!(),
                         }
-                        config.macros.library.insert(id, definition);
-                    }
-                    C::Delete(id) => config.delete_macro(&id),
-                    C::Emergency(chord) => config.macros.emergency_stop = chord,
-                    C::Bind {
-                        device,
-                        button,
-                        application,
-                        id,
-                    } => {
-                        let action = id.map_or(Action::None, Action::RunMacro);
-                        if let Some(application) = application {
-                            config.set_per_app_binding(&device, &application, button, Some(action));
-                        } else {
-                            config.set_binding(&device, button, Binding::Single(action));
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-                file.save(&config).map_err(|e| e.to_string())?;
+                        let config = edit.config().clone();
+                        let revision = edit.commit().map_err(|e| e.to_string())?;
+                        Ok((config, revision))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
+                let macros = config.macros.clone();
                 handle.configure(config.clone());
                 self.orchestrator.lock().await.reload_config(config);
+                self.observable.set_config_revision(revision);
                 self.dispatcher.cancel_all_buttons();
+                return Ok(MacroReply {
+                    config: macros,
+                    imports: vec![],
+                });
             }
         }
         Ok(MacroReply {
-            config: ConfigFile::load_or_default()
-                .map_err(|e| e.to_string())?
-                .0
-                .macros,
+            config: Config::load_or_default().map_err(|e| e.to_string())?.macros,
             imports: vec![],
         })
     }
@@ -353,21 +373,11 @@ impl Agent for AgentServer {
         route: DeviceRoute,
         status: SmartShiftStatus,
     ) -> Result<(), WriteError> {
-        self.shared
-            .device(&route)
-            .run(HidppOperation::WriteSmartShift, |c| async move {
-                openlogi_hid::set_smartshift_on(&c, status).await
-            })
-            .await
+        self.shared.set_smartshift(&route, status).await
     }
 
     async fn read_dpi(self, _: Context, route: DeviceRoute) -> Result<DpiInfo, WriteError> {
-        self.shared
-            .device(&route)
-            .run(HidppOperation::ReadDpiCapabilities, |c| async move {
-                openlogi_hid::get_dpi_info_on(&c).await
-            })
-            .await
+        self.shared.read_dpi(&route).await
     }
 
     async fn read_smartshift(
@@ -375,12 +385,7 @@ impl Agent for AgentServer {
         _: Context,
         route: DeviceRoute,
     ) -> Result<SmartShiftStatus, WriteError> {
-        self.shared
-            .device(&route)
-            .run(HidppOperation::ReadSmartShift, |c| async move {
-                openlogi_hid::get_smartshift_status_on(&c).await
-            })
-            .await
+        self.shared.read_smartshift(&route).await
     }
 
     async fn read_wheel(
@@ -401,21 +406,11 @@ impl Agent for AgentServer {
         _: Context,
         route: DeviceRoute,
     ) -> Result<BacklightState, WriteError> {
-        self.shared
-            .device(&route)
-            .run(HidppOperation::ReadBacklight, |c| async move {
-                openlogi_hid::get_backlight_on(&c).await
-            })
-            .await
+        self.shared.read_backlight(&route).await
     }
 
     async fn read_fn_lock(self, _: Context, route: DeviceRoute) -> Result<FnLockState, WriteError> {
-        self.shared
-            .keyboard_device(&route)
-            .run(HidppOperation::ReadFnLock, |c| async move {
-                openlogi_hid::get_fn_lock_on(&c).await
-            })
-            .await
+        self.shared.read_fn_lock(&route).await
     }
 
     async fn read_disable_keys(
@@ -606,12 +601,7 @@ impl Agent for AgentServer {
         _: Context,
         route: DeviceRoute,
     ) -> Result<SidetoneLevel, WriteError> {
-        self.shared
-            .device(&route)
-            .run(HidppOperation::ReadSidetone, |c| async move {
-                openlogi_hid::get_sidetone_on(&c).await
-            })
-            .await
+        self.shared.read_sidetone(&route).await
     }
 
     async fn set_sidetone(
@@ -669,19 +659,13 @@ impl Agent for AgentServer {
         route: DeviceRoute,
         enabled: bool,
     ) -> Result<(), WriteError> {
-        self.shared
-            .hardware()
-            .apply_light(&route, LightCommand::Power(enabled))
-            .await?;
-        if !self
-            .orchestrator
-            .lock()
-            .await
-            .set_manual_light_power(&route, enabled)
-        {
-            warn!(?route, "manual light power applied without camera override");
-        }
-        Ok(())
+        orchestrator::write_manual_light_power(
+            &self.orchestrator,
+            &self.shared.hardware(),
+            &route,
+            enabled,
+        )
+        .await
     }
 
     async fn next_action_ring(self, _: Context) -> Option<ActionRingInvocation> {

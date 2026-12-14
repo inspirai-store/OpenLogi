@@ -2,7 +2,7 @@
 
 use super::language::{LanguageOption, language_select_field};
 use crate::ui::theme::FocusRingStyle as _;
-use gpui::{ElementId, img};
+use gpui::ElementId;
 use openlogi_core::config::AppIcon;
 
 use super::{
@@ -263,7 +263,7 @@ fn icon_card(icon: AppIcon, selected: bool, accent: Hsla, pal: Palette) -> impl 
                 // No preview means a bundle built before this icon existed;
                 // the card stays, empty, rather than shifting the row.
                 .when_some(preview, |this, path| {
-                    this.child(img(path).size(px(64.)))
+                    this.child(crate::services::assets::ScaledImage::exact(path, 64., 64.))
                 }),
         )
         .child(
@@ -460,8 +460,11 @@ fn theme_picker(
                 .child(tr!("appearance.no_themes_match_query", query => query))
         })
         .when(!no_matches, |grid| {
-            grid.flex()
-                .flex_wrap()
+            // Columns share the page width, so the grid ends where the filter
+            // row above it ends at every interface scale. The Settings window
+            // cannot shrink below the width four columns were sized for.
+            grid.grid()
+                .grid_cols(4)
                 .gap_2()
                 .children(themes.into_iter().map(|(name, mode, swatch)| {
                     let selected = name == active;
@@ -559,7 +562,6 @@ fn theme_card(
     let stored = name.clone();
     ChoiceCard::new((ElementId::from("theme"), name.clone()), name.clone())
         .selected(selected)
-        .w(px(132.))
         .p(px(8.))
         .gap_2()
         .rounded(pal.card_radius)

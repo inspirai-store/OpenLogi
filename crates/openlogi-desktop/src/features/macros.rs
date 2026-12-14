@@ -13,7 +13,7 @@ mod workspace;
 
 use editor::{Editor, EventRow};
 use gpui::{Context, Entity, FocusHandle, Subscription, Task};
-use gpui_component::input::InputState;
+use gpui_kit::component::input::InputState;
 use openlogi_core::macros::{MacroDefinition, MacroImport, MacroStatus, g604::G604Status};
 use std::{collections::BTreeSet, time::Instant};
 

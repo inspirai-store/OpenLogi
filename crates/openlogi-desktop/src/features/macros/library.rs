@@ -4,15 +4,15 @@ use crate::{
     state::AppState,
     ui::{
         components::{control_button, control_input},
-        theme::{self, Typography as _},
+        theme::{self, PressableStyle as _, Typography as _},
     },
 };
 use gpui::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_base::Button as BaseButton;
-use gpui_component::{
+use gpui_kit::base::Button as BaseButton;
+use gpui_kit::component::{
     Disableable as _, WindowExt as _,
     button::ButtonVariants as _,
     h_flex,
@@ -40,23 +40,21 @@ impl MacroPanel {
     pub(super) fn render_library(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let pal = theme::palette(cx);
         let query = self.search.read(cx).value().to_lowercase();
-        let library = AppState::try_read(cx)
-            .map(|s| {
-                s.macro_config()
-                    .library
-                    .iter()
-                    .map(|(id, def)| {
-                        let bound = BUTTONS
-                            .iter()
-                            .filter(|&&button| s.macro_binding(button) == Some(id.as_str()))
-                            .map(|button| button.label())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        (id.clone(), def.clone(), bound)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let library = AppState::try_read(cx).map_or_default(|s| {
+            s.macro_config()
+                .library
+                .iter()
+                .map(|(id, def)| {
+                    let bound = BUTTONS
+                        .iter()
+                        .filter(|&&button| s.macro_binding(button) == Some(id.as_str()))
+                        .map(|button| button.label())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    (id.clone(), def.clone(), bound)
+                })
+                .collect::<Vec<_>>()
+        });
         let empty = library.is_empty();
         let rows = library
             .into_iter()
@@ -74,7 +72,7 @@ impl MacroPanel {
                     .border_l_2()
                     .border_color(if selected { theme::accent() } else { pal.panel })
                     .when(selected, |row| row.bg(theme::accent_tint()))
-                    .hover(move |row| row.bg(pal.control_hover))
+                    .pressable_fill(selected, pal)
                     .disabled(self.locked())
                     .accessibility_label(def.name.clone())
                     .child(
@@ -117,7 +115,7 @@ impl MacroPanel {
                             .gap_1()
                             .child(
                                 control_button("macro-new")
-                                    .icon(gpui_component::IconName::Plus)
+                                    .icon(gpui_kit::component::IconName::Plus)
                                     .label(tr!("macros.new"))
                                     .disabled(self.locked())
                                     .on_click(
@@ -257,7 +255,7 @@ impl MacroPanel {
     fn rename(&self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.entity();
         let input = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
+            gpui_kit::component::input::InputState::new(window, cx)
                 .default_value(self.editor.definition.name.clone())
         });
         window.open_dialog(cx, move |dialog, _, _| {
@@ -317,7 +315,7 @@ impl MacroPanel {
     fn emergency_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.entity();
         let input = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
+            gpui_kit::component::input::InputState::new(window, cx)
                 .default_value(self.emergency.read(cx).value())
         });
         window.open_dialog(cx, move |dialog, _, _| {

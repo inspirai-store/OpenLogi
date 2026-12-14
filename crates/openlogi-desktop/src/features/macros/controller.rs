@@ -8,7 +8,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     ParentElement as _, Styled as _, Task, Window,
 };
-use gpui_component::{
+use gpui_kit::component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -560,8 +560,12 @@ impl MacroPanel {
         let starting = matches!(command, MacroCommand::Record);
         let target = stopping.then_some(self.recording).flatten();
         let (reply, rx) = tokio::sync::oneshot::channel();
-        if !AppState::try_read(cx).is_some_and(|s| s.macro_request(MacroControl { command, reply }))
-        {
+        if !AppState::try_read(cx).is_some_and(|s| {
+            s.macro_request(MacroControl {
+                command: Box::new(command),
+                reply,
+            })
+        }) {
             self.message = Some(tr!("macros.agent_unavailable").into());
             if starting {
                 self.recording = None;
@@ -667,7 +671,7 @@ impl MacroPanel {
             dialog
                 .title(tr!("macros_ui.recording_review"))
                 .child(
-                    gpui_component::v_flex()
+                    gpui_kit::component::v_flex()
                         .id("recovered-events")
                         .max_h(gpui::rems(20.))
                         .overflow_y_scrollbar()
